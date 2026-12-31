@@ -107,6 +107,170 @@ impl Crc32cStream {
     }
 }
 
+/// GF(2) matrix-vector multiply for CRC32C combine (zlib-style,
+/// reflected Castagnoli polynomial): `sum = mat * vec`.
+fn crc32c_gf2_times(mat: &[u32; 32], mut vec: u32) -> u32 {
+    let mut sum: u32 = 0;
+    let mut i = 0;
+    while vec != 0 {
+        if vec & 1 != 0 {
+            sum ^= mat[i];
+        }
+        vec >>= 1;
+        i += 1;
+    }
+    sum
+}
+
+/// `square = mat * mat` (GF(2) matrix square) for combine.
+fn crc32c_gf2_square(square: &mut [u32; 32], mat: &[u32; 32]) {
+    for (n, slot) in square.iter_mut().enumerate() {
+        *slot = crc32c_gf2_times(mat, mat[n]);
+    }
+}
+
+/// Combine two finished CRC32C values: `crc32c_combine(crc(ab),
+/// crc(b), len(b)) == crc(a ++ b)` (zlib `crc32_combine` ported
+/// to the reflected Castagnoli polynomial `0x82F63B78`).
+pub(crate) fn crc32c_combine(mut crc1: u32, crc2: u32, mut len2: u64) -> u32 {
+    let mut odd = [0u32; 32];
+    let mut even = [0u32; 32];
+    odd[0] = 0x82F6_3B78;
+    let mut row: u32 = 1;
+    for slot in odd.iter_mut().skip(1) {
+        *slot = row;
+        row <<= 1;
+    }
+    crc32c_gf2_square(&mut even, &odd);
+    crc32c_gf2_square(&mut odd, &even);
+    loop {
+        crc32c_gf2_square(&mut even, &odd);
+        if len2 & 1 != 0 {
+            crc1 = crc32c_gf2_times(&even, crc1);
+        }
+        len2 >>= 1;
+        if len2 == 0 {
+            break;
+        }
+        crc32c_gf2_square(&mut odd, &even);
+        if len2 & 1 != 0 {
+            crc1 = crc32c_gf2_times(&odd, crc1);
+        }
+        len2 >>= 1;
+        if len2 == 0 {
+            break;
+        }
+    }
+    crc1 ^ crc2
+}
+
+/// Four-lane parallel CRC32C over a byte string of known total
+/// length (issue #560 round 5): the serial SSE4.2 chain is
+/// latency-bound (~2.4 GB/s measured), which put the seal-time
+/// `.parted` source CRC over the +2% seal budget. Lanes consume
+/// contiguous quarters concurrently (instruction-level
+/// parallelism) and combine at `finish` — bit-identical to
+/// [`crc32c_fast`] over the concatenation. Feeding more or fewer
+/// bytes than `total_len` is a caller bug (extra bytes land in
+/// the last lane and corrupt the result, like any CRC misuse).
+#[derive(Debug, Clone)]
+pub(crate) struct Crc32cParallel4 {
+    lanes: [Crc32cStream; 4],
+    lane_lens: [u64; 4],
+    quarter: u64,
+    total: u64,
+    pos: u64,
+}
+
+impl Crc32cParallel4 {
+    pub(crate) fn new(total_len: u64) -> Self {
+        let quarter = total_len.div_ceil(4).max(1);
+        Crc32cParallel4 {
+            lanes: [
+                Crc32cStream::new(),
+                Crc32cStream::new(),
+                Crc32cStream::new(),
+                Crc32cStream::new(),
+            ],
+            lane_lens: [0; 4],
+            quarter,
+            total: total_len,
+            pos: 0,
+        }
+    }
+
+    pub(crate) fn update(&mut self, mut data: &[u8]) {
+        while !data.is_empty() {
+            let lane = (self.pos / self.quarter).min(3) as usize;
+            let lane_end = if lane < 3 {
+                (lane as u64 + 1) * self.quarter
+            } else {
+                self.total
+            };
+            let take = (lane_end.saturating_sub(self.pos) as usize).min(data.len());
+            let take = take.max(1);
+            self.lanes[lane].update(&data[..take]);
+            self.lane_lens[lane] += take as u64;
+            self.pos += take as u64;
+            data = &data[take..];
+        }
+    }
+
+    pub(crate) fn finish(&self) -> u32 {
+        let mut crc = self.lanes[0].finish();
+        for lane in 1..4 {
+            crc = crc32c_combine(crc, self.lanes[lane].finish(), self.lane_lens[lane]);
+        }
+        crc
+    }
+}
+
+#[cfg(test)]
+mod parallel_crc_tests {
+    use super::*;
+
+    fn patterned(len: usize) -> Vec<u8> {
+        (0..len)
+            .map(|i| ((i * 2654435761usize) >> 13) as u8)
+            .collect()
+    }
+
+    #[test]
+    fn parallel4_matches_serial_and_combine_concats() {
+        for len in [0usize, 1, 3, 7, 8, 15, 16, 31, 100, 4096, 1_000_003] {
+            let data = patterned(len);
+            let want = crc32c_fast(&data);
+            // One-shot parallel feed.
+            let mut p = Crc32cParallel4::new(len as u64);
+            p.update(&data);
+            assert_eq!(p.finish(), want, "parallel one-shot len={len}");
+            // Chunked feeds (writer-style 64 KiB / odd splits).
+            let mut p = Crc32cParallel4::new(len as u64);
+            let mut at = 0;
+            let mut step = 1usize;
+            while at < data.len() {
+                let end = (at + step).min(data.len());
+                p.update(&data[at..end]);
+                at = end;
+                step = step.saturating_mul(3).min(65_536);
+            }
+            assert_eq!(p.finish(), want, "parallel chunked len={len}");
+            // Combine property at every split of a small buffer.
+            if len <= 100 {
+                for split in 0..=len {
+                    let a = crc32c_fast(&data[..split]);
+                    let b = crc32c_fast(&data[split..]);
+                    assert_eq!(
+                        crc32c_combine(a, b, (len - split) as u64),
+                        want,
+                        "combine split={split} len={len}"
+                    );
+                }
+            }
+        }
+    }
+}
+
 /// CRC-32C over a sealed body's *present* runs: for every symbol
 /// slot with a non-empty run, in body (slot) order, a marker byte,
 /// the slot's dictionary string (length-prefixed), and the run
@@ -792,25 +956,6 @@ pub(crate) fn verify_partition_checksums(storage: &Path, schema: &[ColumnDef]) -
     }
 }
 
-/// Recovery gate (`recover_partition_dir`, before any truncation):
-/// like [`verify_partition_checksums`] but tolerates the
-/// stale-short / recorded-missing shapes recovery's row-count
-/// reconciliation completes (#536 exception — see
-/// [`PartitionChecksumReport::recovery_corruption`]). Malformed
-/// sidecar, strict-manifest and CRC-mismatch refusals are
-/// identical, so checkpointed bytes are still verified before
-/// recovery modifies anything.
-pub(crate) fn verify_partition_checksums_recovery(
-    storage: &Path,
-    schema: &[ColumnDef],
-) -> Result<()> {
-    let report = verify_partition_checksums_report(storage, schema)?;
-    match report.recovery_corruption() {
-        Some(msg) => Err(Error::CorruptColumnFile(msg)),
-        None => Ok(()),
-    }
-}
-
 /// Process-lifetime memo for partition checksum verdicts, keyed by
 /// (storage dir, schema fingerprint, sidecar content CRC, manifest
 /// content CRC): a sidecar or manifest rewrite (checkpoint /
@@ -829,10 +974,24 @@ pub(crate) fn verify_partition_checksums_recovery(
 /// only grow by appends; a damaged verdict is rechecked on ANY
 /// snapshot change (length or mtime — a same-length restore must
 /// clear it); any shrink rechecks even a healthy verdict.
+/// Certified sidecar entries handed to `Partition` (issue #560
+/// round 5): `(file stem, recorded len, recorded CRC)` for every
+/// column whose sidecar verification passed on the memo pass.
+pub(crate) type CertifiedCrcs = Vec<(crate::types::FileStem, u64, u32)>;
+
 type ChecksumVerdictKey = (PathBuf, u32, u32, u32);
 type ChecksumVerdict = (
     Option<String>,
     Vec<(Option<u64>, Option<std::time::SystemTime>)>,
+    // Certified `(file stem, recorded len, recorded CRC)` entries
+    // whose sidecar verification passed (`Ok` / `OkPrefix`),
+    // captured on the same verification pass (issue #560 round
+    // 5): `Partition` hands these to the derived-index gates so
+    // a sealed partition's expected source CRC is O(1) instead
+    // of a streaming re-read. Appends keep the entries valid
+    // (the certified prefix bytes never change in place — see
+    // the memo validity rules below).
+    CertifiedCrcs,
 );
 static CHECKSUM_VERDICTS: OnceLock<Mutex<HashMap<ChecksumVerdictKey, ChecksumVerdict>>> =
     OnceLock::new();
@@ -859,6 +1018,65 @@ pub(crate) fn clear_partition_checksum_verdicts() {
 /// record at all yields `None` (unverified here; recovery owns
 /// those verdicts).
 pub(super) fn partition_checksum_error(storage: &Path, schema: &[ColumnDef]) -> Option<String> {
+    memoized_checksum_verdict(storage, schema).and_then(|(verdict, _)| verdict)
+}
+
+/// Certified `(stem, len, crc)` entries for one storage dir from
+/// the same memoized verification pass as
+/// [`partition_checksum_error`] (issue #560 round 5). Empty when
+/// the report cannot be computed or no sidecar entry verified.
+pub(crate) fn partition_certified_crcs(storage: &Path, schema: &[ColumnDef]) -> CertifiedCrcs {
+    memoized_checksum_verdict(storage, schema)
+        .map(|(_, entries)| entries)
+        .unwrap_or_default()
+}
+
+/// Shared memoized-verdict computation behind
+/// [`partition_checksum_error`] and [`partition_certified_crcs`]:
+/// one verification pass fills both the corruption verdict and
+/// the certified-CRC entries, so handing CRCs to `Partition`
+/// costs no extra streaming reads. `None` when the report
+/// itself cannot be computed (Io), matching the error fn's
+/// long-standing shape.
+/// Certified `(stem, len, crc)` entries for the files whose
+/// per-file verdict in `report` verified (`Ok` / `OkPrefix`),
+/// from a fresh sidecar parse (issue #560 round 5). Shared by
+/// the memoized-verdict path and recovery's checksum gate so
+/// both hand `Partition` / the discard checks the same entries
+/// without a second verification pass.
+pub(crate) fn certified_entries_from_report(
+    storage: &Path,
+    report: &PartitionChecksumReport,
+) -> CertifiedCrcs {
+    let verified: std::collections::HashSet<&crate::types::FileStem> = report
+        .columns
+        .iter()
+        .filter_map(|(name, status)| match status {
+            ColumnChecksumStatus::Ok | ColumnChecksumStatus::OkPrefix { .. } => Some(name),
+            _ => None,
+        })
+        .collect();
+    certified_entries_from_verified(storage, &verified)
+}
+
+fn certified_entries_from_verified(
+    storage: &Path,
+    verified: &std::collections::HashSet<&crate::types::FileStem>,
+) -> CertifiedCrcs {
+    match fs::read(storage.join(CHECKSUMS_FILE)) {
+        Ok(bytes) => parse_checksums(&bytes)
+            .unwrap_or_default()
+            .into_iter()
+            .filter(|(name, _, _)| verified.contains(name))
+            .collect(),
+        Err(_) => Vec::new(),
+    }
+}
+
+fn memoized_checksum_verdict(
+    storage: &Path,
+    schema: &[ColumnDef],
+) -> Option<(Option<String>, CertifiedCrcs)> {
     let sidecar_crc = fs::read(storage.join(CHECKSUMS_FILE))
         .map(|b| crc32c_fast(&b))
         .unwrap_or(0);
@@ -872,7 +1090,7 @@ pub(super) fn partition_checksum_error(storage: &Path, schema: &[ColumnDef]) -> 
     let cache = CHECKSUM_VERDICTS.get_or_init(|| Mutex::new(HashMap::new()));
     {
         let cache = crate::lock(cache);
-        if let Some((verdict, stored)) = cache.get(&key) {
+        if let Some((verdict, stored, entries)) = cache.get(&key) {
             let still_valid = match verdict {
                 // Healthy: appends only grow files and never rewrite
                 // checkpointed prefixes, so growth keeps the verdict;
@@ -887,18 +1105,22 @@ pub(super) fn partition_checksum_error(storage: &Path, schema: &[ColumnDef]) -> 
                 Some(_) => snapshot == *stored,
             };
             if still_valid {
-                return verdict.clone();
+                return Some((verdict.clone(), entries.clone()));
             }
         }
     }
     let report = verify_partition_checksums_report(storage, schema).ok()?;
     let verdict = report.corruption();
+    // Certified entries: re-parse the (small) sidecar and keep
+    // the entries whose per-file verdict verified Ok/OkPrefix —
+    // the report itself carries no (len, crc) on `Ok`.
+    let entries = certified_entries_from_report(storage, &report);
     let mut cache = crate::lock(cache);
     if cache.len() >= 4096 && !cache.contains_key(&key) {
         cache.clear();
     }
-    cache.insert(key, (verdict.clone(), snapshot));
-    verdict
+    cache.insert(key, (verdict.clone(), snapshot, entries.clone()));
+    Some((verdict, entries))
 }
 
 /// Test / fault-injection pause inside [`write_partition_checksums`],

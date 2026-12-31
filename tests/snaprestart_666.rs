@@ -126,6 +126,60 @@ fn persisted_snap_base(repl_root: &Path) -> Option<(u64, u64)> {
     }
 }
 
+/// Persisted snapshot-base record CRC (`snap_base_crc=` line), when
+/// the persisted identity carries one (#669).
+fn persisted_snap_base_crc(repl_root: &Path) -> Option<u32> {
+    let text = std::fs::read_to_string(repl_root.join(".repl_state")).expect("read repl_state");
+    text.lines()
+        .filter_map(|l| l.trim().strip_prefix("snap_base_crc="))
+        .next()
+        .and_then(|v| u32::from_str_radix(v.trim(), 16).ok())
+}
+
+/// Rewrite `.repl_state` dropping every `snap_base_*` line and
+/// re-fixing the CRC trailer: the exact file the install's
+/// applied-persist (but not yet the snapshot-base persist) leaves
+/// behind in the #666 window.
+fn strip_snap_base_from_state(repl_root: &Path) {
+    let path = repl_root.join(".repl_state");
+    let text = std::fs::read_to_string(&path).expect("read repl_state");
+    let mut body = String::new();
+    for line in text.lines() {
+        if line.starts_with("crc=") || line.starts_with("snap_base_") {
+            continue;
+        }
+        body.push_str(line);
+        body.push('\n');
+    }
+    let fixed = format!("{body}crc={:08x}\n", crc32c(body.as_bytes()));
+    std::fs::write(&path, fixed).expect("rewrite repl_state without snap_base");
+}
+
+/// Edit the `seq=`/`term=` header lines of the installed
+/// `snapshot.manifest` (the reviewer's forged-manifest shapes).
+fn edit_manifest(repl_root: &Path, seq: Option<u64>, term: Option<u64>) {
+    let path = repl_root.join("snapshot.manifest");
+    let text = std::fs::read_to_string(&path).expect("read snapshot.manifest");
+    let mut out = String::new();
+    for line in text.lines() {
+        if let Some(v) = seq {
+            if line.starts_with("seq=") {
+                out.push_str(&format!("seq={v}\n"));
+                continue;
+            }
+        }
+        if let Some(v) = term {
+            if line.starts_with("term=") {
+                out.push_str(&format!("term={v}\n"));
+                continue;
+            }
+        }
+        out.push_str(line);
+        out.push('\n');
+    }
+    std::fs::write(&path, out).expect("rewrite snapshot.manifest");
+}
+
 fn drop_engine(engine: Arc<Engine>, state: Arc<ReplState>) {
     engine.abandon_replication();
     drop(engine);
@@ -451,4 +505,243 @@ fn startup_tx_scan_still_reports_real_gap() {
         }
         Ok(_opened) => panic!("mid-range WAL hole must refuse the open (adopted silently)"),
     }
+}
+
+/// Install the seed snapshot on a fresh follower and drop the
+/// engine, returning the follower root, the pre-install
+/// `.repl_state` bytes and the manifest identity.
+fn installed_follower(base: &Path, seed: &Seed) -> (PathBuf, Vec<u8>) {
+    let froot = base.join("follower");
+    let (follower, fstate) = repl_engine(&froot, Role::Replica, "follower");
+    let pre_install_state =
+        std::fs::read(froot.join(".repl_state")).expect("pre-install .repl_state");
+    let install_dir = base.join("install-a");
+    copy_tree(&seed.snap_dir, &install_dir);
+    install_snapshot(&follower, &fstate, &install_dir, &seed.manifest, false)
+        .expect("install snapshot");
+    assert_eq!(ids(&follower), vec![10, 20, 30], "installed rows");
+    drop_engine(follower, fstate);
+    (froot, pre_install_state)
+}
+
+/// #669: adoption in the #666 window must restore the snapshot-base
+/// record CRC from `snapshot.manifest` (both windows: applied still
+/// pre-install, and applied already at the base with only the
+/// snapshot-base persist lost), so the manual-failover overlap
+/// probe keeps full `(term, CRC)` verification. Pre-fix, both
+/// windows restored the identity with `crc=None`.
+#[test]
+fn restart_after_kill_in_wal_reset_restores_base_crc() {
+    for already_at_base in [false, true] {
+        let base = tempfile::tempdir().expect("tempdir");
+        let seed = seed_leader(base.path());
+        let seq = seed.manifest.seq;
+        let term = seed.manifest.term;
+        let crc = seed
+            .manifest
+            .base_record_crc
+            .expect("seed snapshot must carry a base_record_crc (precondition)");
+        let (froot, pre_install_state) = installed_follower(base.path(), &seed);
+
+        if already_at_base {
+            // Applied persist landed (applied_seq == snapshot seq),
+            // the snapshot-base persist did not.
+            strip_snap_base_from_state(&froot);
+            assert_eq!(
+                persisted_applied_seq(&froot),
+                seq,
+                "precondition: applied already at the base"
+            );
+            assert_eq!(
+                persisted_snap_base(&froot),
+                None,
+                "precondition: no snapshot-base identity persisted"
+            );
+        } else {
+            std::fs::write(froot.join(".repl_state"), &pre_install_state)
+                .expect("restore pre-install .repl_state");
+        }
+        eprintln!(
+            "basecrc669 restore shape already_at_base={already_at_base} seq={seq} term={term} crc={crc:08x} (N=1 shape)"
+        );
+
+        let (reopened, rstate) = repl_engine(&froot, Role::Replica, "follower");
+        assert_eq!(ids(&reopened), vec![10, 20, 30], "snapshot rows survive");
+        assert_eq!(rstate.applied_seq(), seq, "restart adopts the WAL base");
+        assert_eq!(
+            persisted_snap_base(&froot),
+            Some((seq, term)),
+            "snapshot-base (seq, term) restored"
+        );
+        assert_eq!(
+            persisted_snap_base_crc(&froot),
+            Some(crc),
+            "snapshot-base CRC restored from snapshot.manifest (#669)"
+        );
+
+        // Replication still lands exactly once after adoption.
+        ok(
+            &seed.leader,
+            "INSERT INTO s VALUES ('2026-12-11 10:00:03', 40, 40.0)",
+        );
+        let tip = seed.lstate.applied_seq();
+        replay_range(&reopened, &seed.lstate, seq + 1, tip);
+        assert_eq!(ids(&reopened), vec![10, 20, 30, 40]);
+        drop_engine(reopened, rstate);
+    }
+    eprintln!("basecrc669 restore shapes N=2 (applied<base, applied==base) passed");
+}
+
+/// #669: when `snapshot.manifest` disagrees with the `wal/BASE`
+/// header and no persisted snapshot-base identity explains the
+/// difference, adoption must REFUSE the open loudly (the reviewer's
+/// `manifest_seq_higher`, `manifest_term_higher` and
+/// `base_seq_above_manifest` shapes) — never advance `applied_seq`
+/// to an uncertified base and skip the records in between. The
+/// refusal must happen before any adoption is persisted.
+#[test]
+fn restart_refuses_when_manifest_disagrees_with_wal_base() {
+    #[derive(Clone, Copy, Debug, PartialEq)]
+    enum Shape {
+        ManifestSeqHigher,
+        ManifestTermHigher,
+        BaseSeqAboveManifest,
+    }
+    for shape in [
+        Shape::ManifestSeqHigher,
+        Shape::ManifestTermHigher,
+        Shape::BaseSeqAboveManifest,
+    ] {
+        let base = tempfile::tempdir().expect("tempdir");
+        let seed = seed_leader(base.path());
+        let seq = seed.manifest.seq;
+        let term = seed.manifest.term;
+        let (froot, pre_install_state) = installed_follower(base.path(), &seed);
+
+        match shape {
+            Shape::ManifestSeqHigher => edit_manifest(&froot, Some(seq + 2), None),
+            Shape::ManifestTermHigher => edit_manifest(&froot, None, Some(term + 6)),
+            Shape::BaseSeqAboveManifest => write_base_header(
+                &froot,
+                seq + 2,
+                term,
+                seed.manifest.base_leader.unwrap_or(0),
+                false,
+            ),
+        }
+        std::fs::write(froot.join(".repl_state"), &pre_install_state)
+            .expect("restore pre-install .repl_state");
+        eprintln!(
+            "basecrc669 mismatch shape {shape:?} seq={seq} term={term}: manifest/BASE disagree (N=1 shape)"
+        );
+
+        match try_repl_engine(&froot, Role::Replica, "follower") {
+            Err(e) => {
+                assert!(
+                    e.contains("snapshot.manifest") && e.contains("wal/BASE"),
+                    "mismatch must be refused naming both files, got: {e}"
+                );
+                eprintln!("basecrc669 mismatch {shape:?} refused as required: {e}");
+            }
+            Ok(opened) => {
+                // `opened` is the engine Arc; name its applied seq
+                // in the failure so a regression is diagnosable.
+                let applied = opened
+                    .0
+                    .replication()
+                    .map(|s| s.applied_seq())
+                    .unwrap_or(u64::MAX);
+                panic!(
+                    "manifest/BASE mismatch {shape:?} must refuse the open \
+                     (adopted silently at applied={applied})"
+                );
+            }
+        }
+        assert_eq!(
+            persisted_applied_seq(&froot),
+            0,
+            "refusal must happen before the adoption is persisted"
+        );
+    }
+    eprintln!("basecrc669 mismatch shapes N=3 refused");
+}
+
+/// #669 guard against over-refusal: crash-reachable shapes whose
+/// base is legitimate must still open.
+/// - No `snapshot.manifest` at all (backup-restore shape: the base
+///   identity lives only in `.repl_state`/BASE): adopt with no CRC,
+///   exactly as before.
+/// - Stale manifest: a completed install persisted the snapshot
+///   base `(seq, term)`, then the WAL base legitimately advanced
+///   past it (compaction): the manifest describes that older,
+///   already-installed snapshot, so the mismatch is explained by
+///   the persisted identity and adoption proceeds.
+#[test]
+fn restart_still_opens_without_or_with_stale_manifest() {
+    // Shape A: manifest deleted.
+    {
+        let base = tempfile::tempdir().expect("tempdir");
+        let seed = seed_leader(base.path());
+        let seq = seed.manifest.seq;
+        let term = seed.manifest.term;
+        let (froot, pre_install_state) = installed_follower(base.path(), &seed);
+        std::fs::remove_file(froot.join("snapshot.manifest")).expect("delete manifest");
+        std::fs::write(froot.join(".repl_state"), &pre_install_state)
+            .expect("restore pre-install .repl_state");
+        eprintln!("basecrc669 no-manifest shape seq={seq} (N=1 shape)");
+
+        let (reopened, rstate) = repl_engine(&froot, Role::Replica, "follower");
+        assert_eq!(ids(&reopened), vec![10, 20, 30], "snapshot rows survive");
+        assert_eq!(rstate.applied_seq(), seq, "base adopted without manifest");
+        assert_eq!(
+            persisted_snap_base(&froot),
+            Some((seq, term)),
+            "identity restored from BASE header alone"
+        );
+        assert_eq!(
+            persisted_snap_base_crc(&froot),
+            None,
+            "no CRC source without a manifest"
+        );
+        drop_engine(reopened, rstate);
+    }
+    // Shape B: stale manifest, base advanced past the installed
+    // snapshot (compaction-shaped on-disk state).
+    {
+        let base = tempfile::tempdir().expect("tempdir");
+        let seed = seed_leader(base.path());
+        let seq = seed.manifest.seq;
+        let term = seed.manifest.term;
+        let (froot, _pre_install_state) = installed_follower(base.path(), &seed);
+        // Completed-install state is on disk (applied == seq,
+        // snap_base == (seq, term, crc)). Advance the WAL base one
+        // seq past the manifest, empty WAL resting there — the
+        // shape a compaction that dropped every segment leaves.
+        write_base_header(
+            &froot,
+            seq + 1,
+            term,
+            seed.manifest.base_leader.unwrap_or(0),
+            false,
+        );
+        assert_eq!(
+            persisted_snap_base(&froot),
+            Some((seq, term)),
+            "precondition: installed snapshot identity persisted"
+        );
+        eprintln!(
+            "basecrc669 stale-manifest shape manifest_seq={seq} base={} (N=1 shape)",
+            seq + 1
+        );
+
+        let (reopened, rstate) = repl_engine(&froot, Role::Replica, "follower");
+        assert_eq!(ids(&reopened), vec![10, 20, 30], "snapshot rows survive");
+        assert_eq!(
+            rstate.applied_seq(),
+            seq + 1,
+            "legitimately advanced base adopted, node not bricked"
+        );
+        drop_engine(reopened, rstate);
+    }
+    eprintln!("basecrc669 no-over-refusal shapes N=2 passed");
 }

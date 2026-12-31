@@ -291,6 +291,12 @@ fn tombstone_fence_late_row_tail_merges_byte_identical_to_sync_seal() {
             .into_iter()
             .map(|n| {
                 let bytes = std::fs::read(gen.join(&n)).expect("read gen file");
+                // Round-5 note (issue #560): no `.parted` masking
+                // anymore — its header stamp is now the CRC of the
+                // body column bytes, identical for identical bodies
+                // regardless of the publishing generation number,
+                // so the full file bytes compare (the round-4 mask
+                // existed only for the generation-bound stamp).
                 (n, bytes)
             })
             .collect()
