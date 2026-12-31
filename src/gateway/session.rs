@@ -275,6 +275,13 @@ struct BatchPlan {
     executes: bool,
     /// Batch contains a Parse (prepare-only batches).
     has_parse: bool,
+    /// Batch executes a read-shaped statement the classifier binds
+    /// to the leader for its side effect (pg_notify, a sequence or
+    /// session-state call, a locking clause; #680). Inside a
+    /// transaction pinned to a replica such a statement must be
+    /// refused rather than executed on the wrong node (round-3
+    /// blocker 3).
+    side_effecting_read: bool,
     /// Batch executes a write-class statement while the session's
     /// role is read-only (refused at the gateway with 42501).
     write_violation: bool,
@@ -2478,6 +2485,13 @@ impl Session {
                                 ) {
                                     saw_write = true;
                                 }
+                                if rec.class == Class::Write
+                                    && crate::gateway::classify::is_side_effecting_read_stmt(
+                                        &rec.sql,
+                                    )
+                                {
+                                    plan.side_effecting_read = true;
+                                }
                                 plan.decision = combine(plan.decision, rec.class);
                                 if plan.hint.is_none() {
                                     plan.hint = rec.hint;
@@ -2532,6 +2546,11 @@ impl Session {
                         let c = classify_one(piece);
                         if matches!(c, Class::Write | Class::Begin { read_only: false }) {
                             saw_write = true;
+                        }
+                        if c == Class::Write
+                            && crate::gateway::classify::is_side_effecting_read_stmt(piece)
+                        {
+                            plan.side_effecting_read = true;
                         }
                         if virtual_kind.is_none() {
                             // #681: note the piece's session effect
@@ -3805,6 +3824,40 @@ impl Session {
             .or(plan.portal_pin)
             .or(self.listen_pin)
             .or(if sync_only { self.awaiting_sync } else { None });
+        // #680 round 3 (blocker 3): a side-effecting read inside a
+        // transaction pinned to a replica (BEGIN READ ONLY pinned
+        // at `eventual`, or a portal bound there) would publish or
+        // lock on the wrong node — pg_notify queued on the replica
+        // is delivered to that node's listeners only, never the
+        // leader's. The pin overrides LeaderBound for ordinary
+        // reads and writes (the engine refuses writes in a
+        // read-only transaction itself), but a side effect must
+        // never silently land on a non-leader: refuse the batch
+        // with 25006 (read_only_sql_transaction) instead. Nothing
+        // is forwarded, so the transaction stays usable.
+        if plan.side_effecting_read {
+            if let Some(pin) = self.tx_pin.or(plan.portal_pin) {
+                if Some(pin) != leader {
+                    self.log(
+                        "refusing side-effecting read in replica-pinned \
+                         transaction (25006)",
+                    );
+                    let _ = self
+                        .respond_error(
+                            write,
+                            "25006",
+                            "ERROR",
+                            "cannot execute a side-effecting statement \
+                             (such as pg_notify or SELECT ... FOR UPDATE) \
+                             in a transaction pinned to a replica: it \
+                             would take effect on the wrong node; commit \
+                             or roll back first, or use leader consistency",
+                        )
+                        .await;
+                    return;
+                }
+            }
+        }
         let retryable = plan.decision == RouteDecision::ReadRoute && pinned.is_none();
         // Phase 7f Bug #23: an unpinned leader-bound (write) batch is
         // retried across a leader change — on a transport failure

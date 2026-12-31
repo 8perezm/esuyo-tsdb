@@ -269,7 +269,9 @@ fn lower_has_word(lower: &str, word: &str) -> bool {
 /// then decides exactly. A miss here must never hide a lexer hit:
 /// every lexer token is a contiguous ASCII word in the lowercased
 /// text, and a locking clause's strength word follows its `for`
-/// within the four words checked below.
+/// somewhere later in the statement (the scan after `for` is
+/// uncapped: a comment between `FOR` and its strength may contain
+/// arbitrarily many words — round-3 blocker 2).
 fn side_effect_prefilter_hit(lower: &str) -> bool {
     // Trigger substrings first: five finds decide an ordinary read
     // (each `str::find` call costs more than its scan on short
@@ -314,11 +316,15 @@ fn side_effect_prefilter_hit(lower: &str) -> bool {
         if !(before_ok && after_ok) {
             continue;
         }
-        // Up to four following words: the strength itself, plus
-        // slack for comment words between FOR and the strength
-        // (`FOR /*x*/ UPDATE`) — the lexer scan decides for real.
+        // Following words until a locking strength or the end:
+        // uncapped, because a comment between FOR and its strength
+        // may contain arbitrarily many words (`FOR /* one two
+        // three four five */ UPDATE`, round-3 blocker 2 — the
+        // round-2 four-word cap missed those and the locking
+        // clause ran on a replica). Scanning to the end can only
+        // over-trigger; the lexer scan decides adjacency for real.
         let mut i = end;
-        for _ in 0..4 {
+        while i < b.len() {
             while i < b.len() && !is_word(b[i]) {
                 i += 1;
             }
@@ -386,6 +392,11 @@ fn mentions_side_effecting_read(sql: &str, lower: &str) -> bool {
     enum State {
         Normal,
         Single,
+        /// `E'...'` escape string: `\` escapes the next byte, so
+        /// `E'it\'s --'` does not close at the escaped quote and
+        /// the `--` inside it starts no comment (round-3
+        /// blocker 1; the engine lexes these via `escape_string`).
+        SingleEscape,
         Double,
         LineComment,
         BlockComment(usize),
@@ -393,6 +404,10 @@ fn mentions_side_effecting_read(sql: &str, lower: &str) -> bool {
     }
     let b = sql.as_bytes();
     let is_word = |c: u8| c.is_ascii_alphanumeric() || c == b'_';
+    // `E'...'` prefix at a quote at `i`: a lone `e`/`E` immediately
+    // before the quote, at a token boundary (not `name'...'`).
+    let is_escape_string =
+        |i: usize| i > 0 && (b[i - 1] == b'e' || b[i - 1] == b'E') && (i < 2 || !is_word(b[i - 2]));
     let mut tokens: Vec<(usize, usize)> = Vec::new();
     let mut state = State::Normal;
     let mut i = 0usize;
@@ -401,7 +416,11 @@ fn mentions_side_effecting_read(sql: &str, lower: &str) -> bool {
             State::Normal => {
                 let c = b[i];
                 if c == b'\'' {
-                    state = State::Single;
+                    state = if is_escape_string(i) {
+                        State::SingleEscape
+                    } else {
+                        State::Single
+                    };
                     i += 1;
                 } else if c == b'"' {
                     state = State::Double;
@@ -431,6 +450,20 @@ fn mentions_side_effecting_read(sql: &str, lower: &str) -> bool {
             }
             State::Single => {
                 if b[i] == b'\'' {
+                    if b.get(i + 1) == Some(&b'\'') {
+                        i += 2;
+                    } else {
+                        state = State::Normal;
+                        i += 1;
+                    }
+                } else {
+                    i += 1;
+                }
+            }
+            State::SingleEscape => {
+                if b[i] == b'\\' {
+                    i = (i + 2).min(b.len());
+                } else if b[i] == b'\'' {
                     if b.get(i + 1) == Some(&b'\'') {
                         i += 2;
                     } else {
@@ -515,6 +548,30 @@ fn mentions_side_effecting_read(sql: &str, lower: &str) -> bool {
     false
 }
 
+/// Whether `sql` is a read-shaped statement that the side-effect
+/// scan binds to the leader (a `pg_notify`/sequence/state call or
+/// a locking clause in any position). The gateway session uses
+/// this to refuse such a statement inside a transaction pinned
+/// to a replica (round-3 blocker 3): executing it there would
+/// publish or lock on the wrong node. Write-first-word statements
+/// (INSERT, NOTIFY, …) are not reads and return false here; a
+/// COPY counts only in its read (TO STDOUT) form.
+pub(crate) fn is_side_effecting_read_stmt(sql: &str) -> bool {
+    let s = strip_leading_comments(sql);
+    let (word, _) = first_word(s);
+    match word.as_str() {
+        "" | "SELECT" | "VALUES" | "WITH" | "SHOW" | "EXPLAIN" => {}
+        "COPY" => {
+            if !copy_to_stdout_is_read(s) {
+                return false;
+            }
+        }
+        _ => return false,
+    }
+    let lower = s.to_ascii_lowercase();
+    mentions_side_effecting_read(s, &lower)
+}
+
 /// Whether a COPY statement is the read-only export form
 /// `COPY <table|query> TO STDOUT [WITH ...]` (R8-3). The direction
 /// keyword is found by a quote/comment-aware scan at parenthesis
@@ -547,8 +604,16 @@ fn top_level_words(sql: &str) -> Vec<String> {
     while i < b.len() {
         match b[i] {
             b'\'' => {
+                // `E'...'` escape string: `\` skips the next byte.
+                let escape = i > 0
+                    && (b[i - 1] == b'e' || b[i - 1] == b'E')
+                    && (i < 2 || !(b[i - 2].is_ascii_alphanumeric() || b[i - 2] == b'_'));
                 i += 1;
                 while i < b.len() {
+                    if escape && b[i] == b'\\' {
+                        i = (i + 2).min(b.len());
+                        continue;
+                    }
                     if b[i] == b'\'' {
                         if b.get(i + 1) == Some(&b'\'') {
                             i += 2;
@@ -721,6 +786,9 @@ pub fn split_statements(sql: &str) -> Vec<String> {
     enum State {
         Normal,
         Single,
+        /// `E'...'` escape string (`\'` does not close it), as in
+        /// `mentions_side_effecting_read` (round-3 blocker 1).
+        SingleEscape,
         Double,
         LineComment,
         BlockComment(usize),
@@ -754,7 +822,17 @@ pub fn split_statements(sql: &str) -> Vec<String> {
             State::Normal => {
                 let b = bytes[i];
                 if b == b'\'' {
-                    state = State::Single;
+                    // Lone `e`/`E` immediately before the quote at
+                    // a token boundary opens an escape string.
+                    let escape = i > 0
+                        && (bytes[i - 1] == b'e' || bytes[i - 1] == b'E')
+                        && (i < 2
+                            || !(bytes[i - 2].is_ascii_alphanumeric() || bytes[i - 2] == b'_'));
+                    state = if escape {
+                        State::SingleEscape
+                    } else {
+                        State::Single
+                    };
                     i += 1;
                 } else if b == b'"' {
                     state = State::Double;
@@ -785,6 +863,20 @@ pub fn split_statements(sql: &str) -> Vec<String> {
             }
             State::Single => {
                 if bytes[i] == b'\'' {
+                    if bytes.get(i + 1) == Some(&b'\'') {
+                        i += 2;
+                    } else {
+                        state = State::Normal;
+                        i += 1;
+                    }
+                } else {
+                    i += 1;
+                }
+            }
+            State::SingleEscape => {
+                if bytes[i] == b'\\' {
+                    i = (i + 2).min(bytes.len());
+                } else if bytes[i] == b'\'' {
                     if bytes.get(i + 1) == Some(&b'\'') {
                         i += 2;
                     } else {
@@ -1215,6 +1307,71 @@ mod tests {
         ] {
             assert_eq!(classify_one(sql), Class::Read, "sql={sql}");
         }
+    }
+
+    #[test]
+    fn escape_strings_and_long_comment_locks_classify() {
+        // Round-3 blocker 1: `E'...'` escape strings. The escaped
+        // quote must not close the literal, so a `--` or `/*`
+        // inside it starts no comment over the real call.
+        for sql in [
+            "SELECT E'it\\'s --', pg_notify('c', 'm')",
+            "SELECT E'it\\'s /*', pg_notify('c', 'm')",
+            "SELECT E'--', pg_notify('c', 'm')",
+            "select e'it\\'s --', pg_notify('c', 'm')",
+            "SELECT E'it\\'s --', 1 FROM t FOR UPDATE",
+            "SELECT E'it\\'s /*', set_config('a.b', '1', false)",
+            "SELECT E'a\\'--b', lastval()",
+            "SELECT E'\\'\\'--', pg_notify('c', 'm')",
+            "SELECT 'plain\\', pg_notify('c', 'm')",
+        ] {
+            assert_eq!(classify_one(sql), Class::Write, "sql={sql}");
+        }
+        // The splitter honours the same escape: the `;` after the
+        // escaped quote is still inside the literal.
+        assert_eq!(
+            split_statements("SELECT E'a\\';b'; SELECT 2"),
+            ["SELECT E'a\\';b'", "SELECT 2"]
+        );
+        assert_eq!(
+            classify_query("SELECT E'a\\';b', pg_notify('c', 'm'); SELECT 2"),
+            Class::Write
+        );
+        // Escape-string contents are literal data: no tokens.
+        for sql in [
+            "SELECT E'pg_notify'",
+            "SELECT E'it\\'s FOR UPDATE'",
+            "SELECT E'FOR UPDATE'",
+        ] {
+            assert_eq!(classify_one(sql), Class::Read, "sql={sql}");
+        }
+
+        // Round-3 blocker 2: the FOR pre-filter must not give up
+        // after four words — comment words between FOR and the
+        // strength are unbounded.
+        for sql in [
+            "SELECT * FROM t FOR /* one two three four five */ UPDATE",
+            "SELECT * FROM t FOR /* a b c d e f g h */ SHARE",
+            "SELECT * FROM t FOR -- one two three four five\n UPDATE",
+            "SELECT * FROM t FOR /* one /* nested two */ three four five six */ NO KEY UPDATE",
+            "SELECT * FROM t FOR/*no spaces here in this comment*/UPDATE",
+            "SELECT pg_is_in_recovery() FROM t FOR /* 1 2 3 4 5 6 7 8 9 10 */ KEY SHARE",
+        ] {
+            assert_eq!(classify_one(sql), Class::Write, "sql={sql}");
+        }
+        // is_side_effecting_read_stmt (the session refusal flag):
+        // read shapes with a scan hit only.
+        assert!(is_side_effecting_read_stmt("SELECT pg_notify('c','m')"));
+        assert!(is_side_effecting_read_stmt(
+            "COPY (SELECT pg_notify('c', sym) FROM t) TO STDOUT"
+        ));
+        assert!(!is_side_effecting_read_stmt("SELECT * FROM t"));
+        assert!(!is_side_effecting_read_stmt("INSERT INTO t VALUES (1)"));
+        assert!(!is_side_effecting_read_stmt("NOTIFY c, 'm'"));
+        assert!(!is_side_effecting_read_stmt("COPY t FROM STDIN"));
+        assert!(is_side_effecting_read_stmt(
+            "SELECT * FROM t FOR /* one two three four five */ UPDATE"
+        ));
     }
 
     #[test]

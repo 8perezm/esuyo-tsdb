@@ -5286,6 +5286,66 @@ async fn side_effecting_reads_are_leader_bound_through_gateway() {
         "case {examined}: set_config must land on the leader session"
     );
 
+    // Case 7 (round 3): an E'...' escape string containing an
+    // escaped quote and `--` before the call must not desync the
+    // classifier (round-2 review blocker 1).
+    raw_set_consistency(&mut sender, "eventual").await;
+    let msgs = sender
+        .roundtrip(&[query_frame(
+            "SELECT E'it\\'s --', pg_notify('gw680chan', 'e680')",
+        )])
+        .await;
+    assert!(error_code(&msgs).is_none(), "e-string pg_notify: {msgs:?}");
+    examined += 1;
+    assert_eq!(
+        next_notification(&mut listener, Duration::from_secs(5)).await,
+        Some(("gw680chan".to_string(), "e680".to_string())),
+        "case {examined}: E-string-desync pg_notify must reach leader listeners"
+    );
+
+    // Case 8 (round 3): inside BEGIN READ ONLY pinned to a replica
+    // (eventual consistency), pg_notify must be refused (25006),
+    // never published on the replica; the transaction stays
+    // usable and the same statement works after COMMIT.
+    let msgs = sender.roundtrip(&[query_frame("BEGIN READ ONLY")]).await;
+    assert!(error_code(&msgs).is_none(), "begin read only: {msgs:?}");
+    let msgs = sender
+        .roundtrip(&[query_frame("SELECT pg_notify('gw680chan', 'txro680')")])
+        .await;
+    examined += 1;
+    assert_eq!(
+        error_code(&msgs).as_deref(),
+        Some("25006"),
+        "case {examined}: pg_notify in a replica-pinned read-only \
+         transaction must be refused, not published on the replica: {msgs:?}"
+    );
+    // An ordinary read in the same transaction still runs.
+    let msgs = sender
+        .roundtrip(&[query_frame("SELECT count(*) FROM ev680")])
+        .await;
+    assert!(error_code(&msgs).is_none(), "read in tx: {msgs:?}");
+    assert_eq!(data_rows(&msgs)[0][0].as_deref(), Some("2"));
+    let msgs = sender.roundtrip(&[query_frame("COMMIT")]).await;
+    assert!(error_code(&msgs).is_none(), "commit: {msgs:?}");
+    // And nothing was published anywhere for the refused call.
+    assert_eq!(
+        next_notification(&mut listener, Duration::from_millis(600)).await,
+        None,
+        "case {examined}: refused pg_notify must not be published anywhere"
+    );
+    let msgs = sender
+        .roundtrip(&[query_frame("SELECT pg_notify('gw680chan', 'after680')")])
+        .await;
+    assert!(
+        error_code(&msgs).is_none(),
+        "after-commit pg_notify: {msgs:?}"
+    );
+    assert_eq!(
+        next_notification(&mut listener, Duration::from_secs(5)).await,
+        Some(("gw680chan".to_string(), "after680".to_string())),
+        "case {examined}: pg_notify after COMMIT must reach leader listeners"
+    );
+
     // Sanity: an ordinary read still runs (and is not turned into
     // anything exotic) under eventual consistency.
     raw_set_consistency(&mut sender, "eventual").await;
@@ -5295,8 +5355,8 @@ async fn side_effecting_reads_are_leader_bound_through_gateway() {
     assert!(error_code(&msgs).is_none(), "ordinary read: {msgs:?}");
     assert_eq!(data_rows(&msgs)[0][0].as_deref(), Some("2"));
 
-    // 1 control (direct leader) + 6 gateway-routed cases.
-    assert_eq!(examined, 7, "examined N={examined} cases");
+    // 1 control (direct leader) + 8 gateway-routed cases.
+    assert_eq!(examined, 9, "examined N={examined} cases");
 
     gw.shutdown().await;
     cluster.proxy.shutdown().await;
