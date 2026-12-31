@@ -315,6 +315,7 @@ fn materialize_patched_dir(
                 &mut crate::partition::Crc32cStream::new(),
                 patch,
                 perm.len(),
+                None,
             )?;
         }
         std::thread::yield_now();

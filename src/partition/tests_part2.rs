@@ -1068,8 +1068,8 @@ fn checksums_sidecar_prefix_shorter_and_corrupt_cases() {
         report.recovery_corruption().is_none(),
         "recovery gate alone tolerates stale-short for completion: {report:?}"
     );
-    verify_partition_checksums_recovery(&part, &schema)
-        .expect("recovery gate tolerates stale-short shape");
+    // (The recovery gate itself is exercised end-to-end via
+    // `recover_partition_dir` in the recovery tests below.)
 
     // Malformed sidecar: hard corruption, loud refusal.
     std::fs::write(part.join(CHECKSUMS_FILE), b"garbage\n").expect("corrupt sidecar");
