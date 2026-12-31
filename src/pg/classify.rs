@@ -1088,7 +1088,13 @@ pub(super) fn map_engine_error(e: &EngineError) -> ErrorInfo {
         EngineError::ReadOnlyReplica(_) => "25006",
         EngineError::NotLeader(_) => "25006",
         EngineError::Cancelled(_) => "57014",
-        EngineError::OutcomeUnknown(_) => "40001",
+        // #688: an unknown outcome is reported as 40003
+        // (statement_completion_unknown), never 40001: drivers retry
+        // 40001 (serialization_failure) automatically, and resending
+        // a write that may have committed would duplicate its rows.
+        // 40001 stays only for SchemaChanged, where nothing was
+        // applied and a retry is safe.
+        EngineError::OutcomeUnknown(_) => "40003",
         EngineError::SchemaChanged(_) => "40001",
         EngineError::LogGap(_) => "55000",
         EngineError::ResultTooLarge(_) => "53200",

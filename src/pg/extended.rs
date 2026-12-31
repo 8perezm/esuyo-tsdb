@@ -205,6 +205,7 @@ where
                         )
                     },
                     true,
+                    true,
                 )
                 .await
                 {
@@ -261,7 +262,7 @@ where
                     Some(tok.as_ref()),
                 )
             });
-            match await_blocking_with_grace(handle, &token).await {
+            match await_blocking_with_grace(handle, &token, true).await {
                 Ok(Some(Ok(out))) => break Outcome::Done(out.per_execute_rows),
                 Ok(Some(Err(f))) => {
                     if matches!(f.error, EngineError::SchemaChanged(_))
@@ -331,6 +332,32 @@ where
         Outcome::Done(rows) => (rows, None),
         Outcome::Failed(rows, info) => (rows, Some(info)),
     };
+    // #688 F3: executes before the failing one committed as their
+    // own autocommit statements and their CommandCompletes are
+    // sent below. A retry-safe code (57014/40001/25006/…) on the
+    // failing execute must not invite resending the batch: report
+    // 40003 naming the committed count. Hard errors keep their
+    // code. Applies to the sequential fallback too.
+    let error_info = error_info.map(|info| {
+        if !committed_rows.is_empty()
+            && matches!(
+                info.code.as_str(),
+                "40001" | "25006" | "40P01" | "55P03" | "57014" | "57P03" | "53300"
+            )
+        {
+            err_info(
+                "40003",
+                format!(
+                    "{}; {} execute(s) committed before the failure — check \
+                     whether the write applied before retrying",
+                    info.message,
+                    committed_rows.len()
+                ),
+            )
+        } else {
+            info
+        }
+    });
     let committed_sets = committed_rows.len();
 
     for (i, rows_affected) in committed_rows.iter().enumerate() {

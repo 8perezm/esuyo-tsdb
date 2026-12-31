@@ -3159,10 +3159,14 @@ impl crate::Engine {
                 if state.wait_for_replica_acks(seq, n, timeout) {
                     Ok(())
                 } else {
-                    Err(Error::Repl(format!(
+                    // Logged and applied locally (#688): the client
+                    // must check before retrying, so this is an
+                    // unknown outcome (40003), not a generic XX000.
+                    Err(Error::OutcomeUnknown(format!(
                         "ack-mode replicas={n} timeout after {}ms waiting for seq {seq}; \
                          the record is logged and applied locally but was not acknowledged \
-                         by enough replicas",
+                         by enough replicas; check whether the write applied before \
+                         retrying",
                         state.config().ack_timeout_ms
                     )))
                 }

@@ -433,7 +433,7 @@ class IngestReconcileTests(unittest.TestCase):
 
 
 class _FakePgError(Exception):
-    def __init__(self, msg, sqlstate="40001"):
+    def __init__(self, msg, sqlstate="40003"):
         super().__init__(msg)
         self.sqlstate = sqlstate
 
@@ -461,7 +461,7 @@ class _RaftFakeCluster:
                 if outcome == "ok":
                     cl.applied += rows
                     return None
-                if outcome == "applied_then_40001":
+                if outcome == "applied_then_40003":
                     cl.applied += rows
                     raise _FakePgError("outcome unknown: write timed out")
                 if outcome == "fail_not_applied":
@@ -502,14 +502,14 @@ class RaftChaosIngestReconcileTests(unittest.TestCase):
         return cl, ing
 
     def test_landed_batch_advances_without_reexecuting(self):
-        cl, ing = self._ingest(["applied_then_40001", "ok"])
+        cl, ing = self._ingest(["applied_then_40003", "ok"])
         self.assertEqual(cl.executed, [50, 50])
         self.assertEqual(cl.applied, 100)
         self.assertEqual(ing.acked, 100)
         self.assertEqual(ing.errors, 0)
         self.assertEqual(ing.reconciled, 1)
         self.assertEqual(ing.retries, 0)
-        self.assertIn("sqlstate=40001", ing.last_error)
+        self.assertIn("sqlstate=40003", ing.last_error)
 
     def test_not_landed_batch_retries_on_fresh_conn(self):
         cl, ing = self._ingest(["fail_not_applied", "ok", "ok"])
@@ -521,12 +521,12 @@ class RaftChaosIngestReconcileTests(unittest.TestCase):
         self.assertIn("sqlstate=08006", ing.last_error)
 
     def test_partial_count_fails_without_reexecuting(self):
-        cl, ing = self._ingest(["applied_then_40001"], count_override=13)
+        cl, ing = self._ingest(["applied_then_40003"], count_override=13)
         self.assertEqual(cl.executed, [50])
         self.assertEqual(ing.acked, 0)
         self.assertEqual(ing.errors, 1)
         self.assertIn("reconcile failed", ing.last_error)
-        self.assertIn("sqlstate=40001", ing.last_error)
+        self.assertIn("sqlstate=40003", ing.last_error)
 
     def test_unavailable_count_fails_without_reexecuting(self):
         cl, ing = self._ingest(["fail_not_applied"], count_unavailable=True)

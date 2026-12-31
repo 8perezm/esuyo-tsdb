@@ -996,9 +996,13 @@ where
                     drop_all_cursors(&session);
                     end_tx_params(&session, true);
                     cleanup_after_tx_end(client, &session, false);
+                    // A panicked publish task may have committed
+                    // (#688): never report a retryable code.
                     Response::Error(Box::new(err_info(
-                        "XX000",
-                        "internal error during COMMIT".to_string(),
+                        "40003",
+                        "internal error during COMMIT; outcome unknown — check \
+                         whether the transaction committed before retrying"
+                            .to_string(),
                     )))
                 }
             };
@@ -1509,8 +1513,8 @@ where
     // INSERTs keep flowing instead of surfacing SQLSTATE 40001 to
     // the client. Both protocols funnel through here (simple
     // `do_query` and extended `do_query` both call `handle_sql`).
-    // Only the typed variant retries — `OutcomeUnknown` shares
-    // SQLSTATE 40001 but may have written, so it never retries.
+    // Only the typed variant retries — `OutcomeUnknown` (40003) may
+    // have written, so it never retries here.
     // #499 round 3: attribution comes from the engine, not from
     // SQL text or tags. The executing thread's publish marker
     // (keyed by backend pid) records the exact seq THIS statement
@@ -1555,6 +1559,7 @@ where
                         )
                     },
                     is_write_statement(sql),
+                    statement_may_write(sql),
                 )
                 .await
             }
@@ -1574,6 +1579,7 @@ where
                         e.execute_with_cancel_in_session(&sql_owned, tok, seq_session_id)
                     },
                     is_write_statement(sql),
+                    statement_may_write(sql),
                 )
                 .await
             }

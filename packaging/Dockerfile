@@ -14,6 +14,18 @@
 # root (<parent>/<name>.raft_meta.json), so in Raft mode pass a
 # nested data dir such as --data-dir /data/db (the dir above it is
 # writable by the esuyo user) rather than /data itself.
+#
+# Release builds pass two build args (the release workflow does):
+#   --build-arg ESUYO_RELEASE_VERSION=X.Y.Z   stamp this exact version
+#                                             into the binaries (the
+#                                             context has no .git, so
+#                                             build.rs cannot tag them)
+#   --build-arg TARGET_CPU=x86-64|generic     generic CPU baseline:
+#                                             x86-64 on linux/amd64
+#                                             (as the release tarball),
+#                                             generic on linux/arm64
+# With no ESUYO_RELEASE_VERSION the binaries report the Cargo.toml
+# version, which is what a plain local `docker build` shows.
 
 FROM rust:1-bookworm AS builder
 
@@ -22,15 +34,31 @@ RUN apt-get update \
     && apt-get install -y --no-install-recommends gcc perl \
     && rm -rf /var/lib/apt/lists/*
 
+ARG TARGET_CPU=x86-64
+ARG ESUYO_RELEASE_VERSION=
+ENV RUSTFLAGS="-C target-cpu=${TARGET_CPU}" \
+    ESUYO_RELEASE_VERSION=${ESUYO_RELEASE_VERSION}
+
 WORKDIR /src
-COPY Cargo.toml Cargo.lock ./
+COPY Cargo.toml Cargo.lock rust-toolchain.toml build.rs ./
 COPY src ./src
 RUN cargo build --release --locked \
         --bin esuyo-server --bin esuyo-gateway \
     && mkdir -p /out \
-    && cp target/release/esuyo-server target/release/esuyo-gateway /out/
+    && cp target/release/esuyo-server target/release/esuyo-gateway /out/ \
+    && strip /out/esuyo-server /out/esuyo-gateway
 
 FROM debian:bookworm-slim
+
+# Same build arg, redeclared in this stage for the OCI labels.
+ARG ESUYO_RELEASE_VERSION=
+LABEL org.opencontainers.image.title="esuyo-tsdb" \
+      org.opencontainers.image.description="esuyo tsdb server speaking the PostgreSQL wire protocol" \
+      org.opencontainers.image.source="https://github.com/8perezm/esuyo-tsdb" \
+      org.opencontainers.image.url="https://github.com/8perezm/esuyo-tsdb" \
+      org.opencontainers.image.vendor="8perezm" \
+      org.opencontainers.image.licenses="Apache-2.0" \
+      org.opencontainers.image.version="${ESUYO_RELEASE_VERSION}"
 
 RUN groupadd --system --gid 10001 esuyo \
     && useradd --system --uid 10001 --gid esuyo \
@@ -38,6 +66,7 @@ RUN groupadd --system --gid 10001 esuyo \
     && install -d -o esuyo -g esuyo /data
 
 COPY --from=builder /out/esuyo-server /out/esuyo-gateway /usr/local/bin/
+COPY LICENSE /usr/local/share/doc/esuyo-tsdb/LICENSE
 
 USER esuyo
 VOLUME ["/data"]

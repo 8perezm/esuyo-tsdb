@@ -384,6 +384,7 @@ use self::core::overflow_msg;
 #[cfg(any(test, feature = "fault-inject"))]
 use self::core::park_at_query_pause;
 use self::core::parse_bool_text;
+pub(crate) use self::core::per_row_applied_failure;
 use self::core::push_numeric16;
 use self::core::push_numeric8;
 use self::core::push_range_tasks;
@@ -548,6 +549,10 @@ pub(crate) use self::dml_insert::try_fast_insert;
 #[cfg(test)]
 pub(crate) use self::dml_insert::upsert_scan_path_count_for_test;
 pub(crate) use self::dml_insert::FastInsert;
+#[cfg(any(test, feature = "fault-inject"))]
+pub use self::dml_insert::{
+    arm_insert_many_pause, insert_many_pause_reached, release_insert_many_pause,
+};
 use self::dml_mutation::batch_returning_rows;
 use self::dml_mutation::empty_returning_result;
 use self::dml_mutation::merged_returning_result;
