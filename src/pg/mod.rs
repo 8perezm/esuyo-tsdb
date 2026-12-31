@@ -236,6 +236,10 @@ use self::core::scrub_safety_limit_params;
 #[cfg(test)]
 use self::core::select_preflight;
 use self::core::send_notice;
+#[cfg(feature = "fault-inject")]
+pub use self::core::set_engine_task_panic_after_once;
+#[cfg(feature = "fault-inject")]
+pub use self::core::set_engine_task_panic_before_once;
 use self::core::simple_piece_kind;
 use self::core::spawn_engine_blocking;
 use self::core::take_no_data_markers;

@@ -1036,6 +1036,54 @@ fn writer_lane_handle() -> Option<tokio::runtime::Handle> {
 /// Spawn `f` on the writer lane when `write` and the lane is
 /// enabled and built; otherwise on the shared runtime's blocking
 /// pool (the historical path).
+/// Test-only (#689): arm one panic for the next engine task spawned
+/// through [`spawn_engine_blocking`], fired *before* the task body
+/// runs, so nothing it would have done happens. Exists because the
+/// thread-local `set_statement_panic_once` hook cannot reach the
+/// pooled writer/blocking threads a pgwire statement runs on.
+/// Compiled only with `fault-inject`; no release-build cost.
+#[cfg(feature = "fault-inject")]
+static ENGINE_TASK_PANIC_BEFORE_ONCE: AtomicBool = AtomicBool::new(false);
+
+/// Test-only (#689): arm one panic for the next engine task spawned
+/// through [`spawn_engine_blocking`], fired *after* the task body
+/// returns successfully — the write may already have committed when
+/// the client is told the task failed (the unknown-outcome shape).
+#[cfg(feature = "fault-inject")]
+static ENGINE_TASK_PANIC_AFTER_ONCE: AtomicBool = AtomicBool::new(false);
+
+/// Arm a one-shot panic before the next engine task body runs (#689).
+#[cfg(feature = "fault-inject")]
+pub fn set_engine_task_panic_before_once() {
+    ENGINE_TASK_PANIC_BEFORE_ONCE.store(true, Ordering::SeqCst);
+}
+
+/// Arm a one-shot panic after the next engine task body returns (#689).
+#[cfg(feature = "fault-inject")]
+pub fn set_engine_task_panic_after_once() {
+    ENGINE_TASK_PANIC_AFTER_ONCE.store(true, Ordering::SeqCst);
+}
+
+#[cfg(feature = "fault-inject")]
+fn panic_before_if_armed() {
+    if ENGINE_TASK_PANIC_BEFORE_ONCE.swap(false, Ordering::SeqCst) {
+        panic!("injected engine task panic before body (#689)");
+    }
+}
+
+#[cfg(not(feature = "fault-inject"))]
+fn panic_before_if_armed() {}
+
+#[cfg(feature = "fault-inject")]
+fn panic_after_if_armed() {
+    if ENGINE_TASK_PANIC_AFTER_ONCE.swap(false, Ordering::SeqCst) {
+        panic!("injected engine task panic after body (#689)");
+    }
+}
+
+#[cfg(not(feature = "fault-inject"))]
+fn panic_after_if_armed() {}
+
 pub(super) fn spawn_engine_blocking<F, T>(write: bool, f: F) -> tokio::task::JoinHandle<T>
 where
     F: FnOnce() -> T + Send + 'static,
@@ -1047,17 +1095,23 @@ where
     // thread-local and misattribute its publish (#499 round 3).
     // `run_engine_blocking_typed_lane` sets the session pid inside
     // its closure, after this reset.
+    let wrapped = move || {
+        panic_before_if_armed();
+        let out = f();
+        panic_after_if_armed();
+        out
+    };
     if write && crate::delete_sched::writer_lane_enabled() {
         if let Some(handle) = writer_lane_handle() {
             return handle.spawn_blocking(move || {
                 crate::sql::sessions::set_current_pid(0);
-                f()
+                wrapped()
             });
         }
     }
     tokio::task::spawn_blocking(move || {
         crate::sql::sessions::set_current_pid(0);
-        f()
+        wrapped()
     })
 }
 
