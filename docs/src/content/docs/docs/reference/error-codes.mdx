@@ -25,13 +25,13 @@ This fails with `23505`. Drivers expose the code, for example as
 
 | Code | Retry | Why |
 |---|---|---|
-| `40001` "schema changed" | yes | nothing was applied |
+| `40001` "schema changed" | yes | the failed statement applied nothing |
 | `40003` "outcome unknown" | check first | the write may or may not have been committed |
 | `40P01`, `55P03` | yes | deadlock or lock not available |
-| `25006`, `57P03` | yes, after a pause | the write was refused; there may be an election under way |
+| `25006`, `57P03` | yes, after a pause | the statement was refused before it was proposed; there may be an election under way |
 | `53300` | yes, after a pause | too many connections |
 | `08006` | check first | the connection to a server was lost; a write may have run |
-| `57014` | yes | the statement was stopped before it was applied; a write already being committed completes instead of failing |
+| `57014` | yes | the statement was cancelled or timed out before anything was applied |
 | `53100`, `53200`, `58030` | after fixing the cause | disk, memory or storage problem |
 | most `22`, `23` and `42` codes | no | fix the data or the statement |
 
@@ -118,7 +118,7 @@ INSERT INTO stock VALUES ('2026-12-11', -1);
 | `3B001` | no such savepoint | check the name |
 | `34000` | no such cursor | check the name |
 | `26000` | no such prepared statement | prepare it again |
-| `40001` | schema changed; nothing was applied | run the statement or transaction again |
+| `40001` | schema changed; the failed statement applied nothing | run the statement or transaction again |
 | `40003` | outcome unknown; the write may or may not have been committed | check whether the write applied before retrying |
 | `40P01` | deadlock | run the transaction again |
 | `55P03` | lock not available (`NOWAIT`) | try again later |
@@ -130,7 +130,7 @@ INSERT INTO stock VALUES ('2026-12-11', -1);
 
 | Code | Cause | What to do |
 |---|---|---|
-| `25006` | write sent to a replica or a node that is not the leader | send it to the leader or use the [gateway](/tsdb/docs/run/gateway/) |
+| `25006` | the statement was refused before it was proposed: sent to a replica or a node that is not the leader, or the leader cannot take the write right now | send it to the leader or use the [gateway](/tsdb/docs/run/gateway/); in a multi-statement batch, statements already reported complete keep their result — run only the failed statement again |
 | `57014` | statement cancelled or timed out; also sent to a terminated connection | retry, or raise `statement_timeout` |
 | `53100` | disk full or quota reached | free space |
 | `53200` | memory limit reached | narrow the query, or see [Memory limits](/tsdb/docs/run/memory-limits/) |

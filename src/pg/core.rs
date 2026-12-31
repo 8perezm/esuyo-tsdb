@@ -1662,9 +1662,13 @@ where
             drop_all_cursors(session);
             end_tx_params(session, true);
             cleanup_after_tx_end(client, session, false);
+            // Twin of the explicit COMMIT arm (query.rs): a panicked
+            // publish task may have committed (#688 F1).
             Err(err_info(
-                "XX000",
-                "internal error during COMMIT".to_string(),
+                "40003",
+                "internal error during COMMIT; outcome unknown — check \
+                 whether the transaction committed before retrying"
+                    .to_string(),
             ))
         }
     }

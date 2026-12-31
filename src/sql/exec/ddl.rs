@@ -1166,11 +1166,34 @@ pub(super) fn execute_truncate(
     stats: &mut ExecStats,
 ) -> Result<QueryResult> {
     let mut total: u64 = 0;
-    for name in tables {
+    // #688 F5 (same shape): tables truncated earlier in this
+    // statement stay truncated, so a retry-safe failure on a later
+    // table reports 40003, never a retry-inviting code.
+    let wrap_truncate_failure = |done: usize, e: Error| -> Error {
+        if done > 0
+            && matches!(
+                e,
+                Error::SchemaChanged(_)
+                    | Error::Cancelled(_)
+                    | Error::NotLeader(_)
+                    | Error::ReadOnlyReplica(_)
+                    | Error::LockNotAvailable(_)
+                    | Error::DeadlockDetected(_)
+            )
+        {
+            Error::OutcomeUnknown(format!(
+                "{done} table(s) already truncated by this statement before it \
+                 failed ({e}); check the tables before retrying"
+            ))
+        } else {
+            e
+        }
+    };
+    for (done, name) in tables.iter().enumerate() {
         let handle = match engine.lookup_table(name) {
             Ok(h) => h,
             Err(Error::TableNotFound(_)) if if_exists => continue,
-            Err(e) => return Err(e),
+            Err(e) => return Err(wrap_truncate_failure(done, e)),
         };
         let schema = handle.schema().to_vec();
         // Signal in-flight writers that the table contents are being
@@ -1201,7 +1224,8 @@ pub(super) fn execute_truncate(
             now_ns,
             stats,
             true,
-        )?;
+        )
+        .map_err(|e| wrap_truncate_failure(done, e))?;
         if let QueryResult::Command { rows_affected, .. } = result {
             total += rows_affected;
         }
@@ -1223,7 +1247,10 @@ pub(super) fn execute_truncate(
         if restart_identity {
             for def in &schema {
                 if let Some(ColumnDefault::NextVal(seq_id)) = def.default {
-                    engine.sequences().set_value(seq_id, 1, false, def.ty)?;
+                    engine
+                        .sequences()
+                        .set_value(seq_id, 1, false, def.ty)
+                        .map_err(|e| wrap_truncate_failure(done + 1, e))?;
                 }
             }
         }

@@ -4,7 +4,10 @@
 //! PostgreSQL semantics (23505 / 23502 / 42P10 shapes), verified
 //! against PG-documented behaviour, not against this implementation.
 
-use esuyo_tsdb::{Engine, Error, QueryResult, Value};
+use std::sync::Arc;
+use std::time::Duration;
+
+use esuyo_tsdb::{CancelToken, Engine, Error, QueryResult, Value};
 
 fn ok(engine: &Engine, sql: &str) -> QueryResult {
     engine
@@ -588,6 +591,81 @@ fn update_from_multiple_match_leaves_prior_rows_applied_382() {
             "per-row contract: prior rows stay committed on error"
         );
     });
+}
+
+/// #688 F5: UPDATE … FROM / DELETE … USING commit per row. When a
+/// cancel lands after some rows applied, the error must be
+/// OutcomeUnknown (40003 on the wire), never Cancelled (57014) —
+/// a retryable code would duplicate the applied rows on retry.
+/// Sweep: 3 deadlines × UPDATE, 2 × DELETE on fresh disk engines;
+/// every attempt must satisfy the invariant and at least one
+/// attempt must actually hit the partial-apply case (N=5).
+#[test]
+fn from_clause_cancel_after_applied_rows_is_outcome_unknown_688() {
+    fn seed(engine: &Engine, n: i64) {
+        ok(engine, "CREATE TABLE t (id LONG PRIMARY KEY, v LONG)");
+        ok(engine, "CREATE TABLE s (id LONG, nv LONG)");
+        let mut tv = String::new();
+        let mut sv = String::new();
+        for i in 1..=n {
+            if i > 1 {
+                tv.push(',');
+                sv.push(',');
+            }
+            tv.push_str(&format!("({i},0)"));
+            sv.push_str(&format!("({i},{})", i * 100));
+        }
+        ok(engine, &format!("INSERT INTO t VALUES {tv}"));
+        ok(engine, &format!("INSERT INTO s VALUES {sv}"));
+    }
+    let mut hits = 0usize;
+    for ms in [2u64, 10, 40] {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let engine = Engine::open(dir.path()).expect("open disk engine");
+        seed(&engine, 120);
+        let token = Arc::new(CancelToken::with_timeout(Duration::from_millis(ms)));
+        let res =
+            engine.execute_with_cancel("UPDATE t SET v = s.nv FROM s WHERE s.id = t.id", token);
+        let applied = value_rows(&engine, "SELECT count(*) FROM t WHERE v = id * 100").remove(0);
+        match res {
+            Ok(_) => assert_eq!(applied, vec![l(120)], "full success applies all rows"),
+            Err(e) => {
+                if applied != vec![l(0)] {
+                    hits += 1;
+                    assert!(
+                        matches!(e, Error::OutcomeUnknown(_)),
+                        "UPDATE…FROM deadline {ms}ms with rows applied must be \
+                         OutcomeUnknown, got {e:?} (applied={applied:?})"
+                    );
+                }
+            }
+        }
+    }
+    for ms in [2u64, 10] {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let engine = Engine::open(dir.path()).expect("open disk engine");
+        seed(&engine, 120);
+        let token = Arc::new(CancelToken::with_timeout(Duration::from_millis(ms)));
+        let res = engine.execute_with_cancel("DELETE FROM t USING s WHERE s.id = t.id", token);
+        let remaining = value_rows(&engine, "SELECT count(*) FROM t").remove(0);
+        match res {
+            Ok(_) => assert_eq!(remaining, vec![l(0)]),
+            Err(e) => {
+                if remaining != vec![l(120)] {
+                    hits += 1;
+                    assert!(
+                        matches!(e, Error::OutcomeUnknown(_)),
+                        "DELETE…USING deadline {ms}ms with rows applied must be \
+                         OutcomeUnknown, got {e:?} (remaining={remaining:?})"
+                    );
+                }
+            }
+        }
+    }
+    assert!(
+        hits >= 1,
+        "sweep (N=5 attempts) never hit a partial-apply cancellation"
+    );
 }
 
 #[test]

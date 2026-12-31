@@ -420,6 +420,33 @@ pub(crate) fn batch_fault_checkpoint(point: u32) -> Result<()> {
     Ok(())
 }
 
+/// Per-row-commit statements (`UPDATE … FROM`, `DELETE … USING`,
+/// #688 F5): rows applied by earlier iterations stay committed when
+/// a later iteration fails, so a retryable error must not invite a
+/// blind retry of the whole statement. With `applied == 0` the
+/// error is unchanged; with rows applied, retry-safe variants
+/// become `OutcomeUnknown` (40003). Atomicity is unchanged.
+pub(crate) fn per_row_applied_failure(applied: u64, e: Error) -> Error {
+    if applied > 0
+        && matches!(
+            e,
+            Error::SchemaChanged(_)
+                | Error::Cancelled(_)
+                | Error::NotLeader(_)
+                | Error::ReadOnlyReplica(_)
+                | Error::LockNotAvailable(_)
+                | Error::DeadlockDetected(_)
+        )
+    {
+        Error::OutcomeUnknown(format!(
+            "{applied} row(s) already applied by this statement before it \
+             failed ({e}); check the table before retrying"
+        ))
+    } else {
+        e
+    }
+}
+
 /// Post-log batch faults surface as outcome-unknown: the batch frame
 /// is durable and applied, so the statement cannot be un-committed.
 pub(crate) fn batch_fault_after_log() -> Result<()> {

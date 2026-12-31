@@ -2882,9 +2882,12 @@ enum AttemptOutcome {
         sent: bool,
     },
     /// Backend refused the batch with SQLSTATE 25006 (read-only /
-    /// not-leader): definitively not applied on that node, and
-    /// nothing was forwarded to the client — safe to retry on the
-    /// rediscovered leader (Phase 7f Bug #23).
+    /// not-leader) before any statement of it executed there:
+    /// definitively not applied on that node, and nothing was
+    /// forwarded to the client — safe to retry on the rediscovered
+    /// leader (Phase 7f Bug #23). Once an earlier statement has
+    /// executed (CommandComplete/rows seen, #688 F7), the replies
+    /// are relayed verbatim instead of resending the batch.
     RefusedNotLeader,
     /// Replaying a recorded statement onto this backend was
     /// rejected with a SQL error from the replayed Parse. The
@@ -3259,6 +3262,12 @@ impl Session {
             .contains("subscribe");
         let mut forwarded = false;
         let mut saw_not_leader = false;
+        // #688 F7: evidence an earlier statement of this batch already
+        // executed on this backend (CommandComplete, returned rows, a
+        // suspended portal). Even buffered and unflushed, such a
+        // statement may have committed: the batch must never be
+        // suppressed and resent whole on another leader.
+        let mut saw_executed = false;
         let mut outcome = AttemptOutcome::Success;
         if conn.write_raw(&raw).await.is_err() {
             // Batch bytes may be partially in the kernel/backend:
@@ -3353,7 +3362,11 @@ impl Session {
                                     self.tx_status = payload[0];
                                 }
                                 proto::append_frame(&mut out, b'Z', &payload);
-                                if suppress_not_leader && saw_not_leader && !forwarded {
+                                if suppress_not_leader
+                                    && saw_not_leader
+                                    && !forwarded
+                                    && !saw_executed
+                                {
                                     outcome = AttemptOutcome::RefusedNotLeader;
                                 } else if proto::write_raw(write, &out).await.is_err() {
                                     outcome = AttemptOutcome::ClientGone;
@@ -3361,6 +3374,7 @@ impl Session {
                                 break;
                             }
                             b's' => {
+                                saw_executed = true;
                                 if let Some(portal) = &plan.execute_portal {
                                     if let Some(p) = self.portals.get_mut(portal) {
                                         p.suspended = true;
@@ -3368,7 +3382,13 @@ impl Session {
                                     }
                                 }
                             }
+                            b'D' => {
+                                // Returned rows: the execute ran (an
+                                // INSERT ... RETURNING has applied).
+                                saw_executed = true;
+                            }
                             b'C' => {
+                                saw_executed = true;
                                 if let Some(portal) = &plan.execute_portal {
                                     if let Some(p) = self.portals.get_mut(portal) {
                                         p.suspended = false;
@@ -3439,7 +3459,8 @@ impl Session {
                             // coming for this batch. A not-yet-
                             // forwarded 25006 keeps the retry-on-
                             // leader semantics of the Z path.
-                            if suppress_not_leader && saw_not_leader && !forwarded {
+                            if suppress_not_leader && saw_not_leader && !forwarded && !saw_executed
+                            {
                                 outcome = AttemptOutcome::RefusedNotLeader;
                             } else if proto::write_raw(write, &out).await.is_err() {
                                 outcome = AttemptOutcome::ClientGone;
@@ -4943,5 +4964,178 @@ mod tests {
         );
         // A statement merely containing the words is not one.
         assert_eq!(stmt_invalidation("SELECT 'DEALLOCATE s1'"), None);
+    }
+
+    /// #688 F7: a 25006 from a later statement must not suppress and
+    /// resend a batch whose earlier statement already completed on
+    /// this backend (buffered CommandComplete or not); with no
+    /// executed statement the Bug #23 suppression still applies.
+    /// Driven against a scripted fake backend over real TCP.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn gw688_not_leader_suppression_skips_executed_batches() {
+        use std::collections::VecDeque;
+        use std::sync::{Arc as StdArc, Mutex as StdMutex};
+
+        let err25006 = proto::msg_error_response(
+            "25006",
+            "ERROR",
+            "writes rejected: apply state poisoned; restart required",
+        );
+        let cmd_complete = proto::frame_bytes(b'C', b"INSERT 0 1");
+        let zframe = proto::frame_bytes(b'Z', b"I");
+        let script: StdArc<StdMutex<VecDeque<Vec<u8>>>> = StdArc::new(StdMutex::new(
+            [
+                // Batch 1: stmt1 completes, stmt2 refused 25006.
+                [cmd_complete.clone(), err25006.clone(), zframe.clone()].concat(),
+                // Batch 2: the only statement refused 25006.
+                [err25006.clone(), zframe.clone()].concat(),
+            ]
+            .into_iter()
+            .collect(),
+        ));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("fake backend listener");
+        let fake_addr = listener.local_addr().expect("fake addr");
+        let server_script = script.clone();
+        let server = tokio::spawn(async move {
+            loop {
+                let Ok((mut sock, _)) = listener.accept().await else {
+                    return;
+                };
+                let script = server_script.clone();
+                tokio::spawn(async move {
+                    // Startup packet: i32 length + body.
+                    let mut lenb = [0u8; 4];
+                    if sock.read_exact(&mut lenb).await.is_err() {
+                        return;
+                    }
+                    let len = i32::from_be_bytes(lenb) as usize;
+                    let mut body = vec![0u8; len.saturating_sub(4)];
+                    if sock.read_exact(&mut body).await.is_err() {
+                        return;
+                    }
+                    let mut out = Vec::new();
+                    out.extend(proto::frame_bytes(b'R', &0i32.to_be_bytes()));
+                    out.extend(proto::frame_bytes(b'S', b"server_version\x0d\0"));
+                    out.extend(proto::frame_bytes(b'K', &[0, 0, 0, 1, 0, 0, 0, 2]));
+                    out.extend(proto::frame_bytes(b'Z', b"I"));
+                    if sock.write_all(&out).await.is_err() {
+                        return;
+                    }
+                    loop {
+                        let mut hdr = [0u8; 5];
+                        if sock.read_exact(&mut hdr).await.is_err() {
+                            return;
+                        }
+                        let plen = i32::from_be_bytes(hdr[1..5].try_into().unwrap()) as usize;
+                        let mut payload = vec![0u8; plen.saturating_sub(4)];
+                        if sock.read_exact(&mut payload).await.is_err() {
+                            return;
+                        }
+                        let reply = script.lock().expect("script").pop_front();
+                        match reply {
+                            Some(bytes) => {
+                                if sock.write_all(&bytes).await.is_err() {
+                                    return;
+                                }
+                            }
+                            None => return,
+                        }
+                    }
+                });
+            }
+        });
+
+        let cfg = GatewayConfig {
+            nodes: vec![crate::gateway::NodeSpec {
+                pg_addr: fake_addr,
+                repl_addr: fake_addr,
+            }],
+            backend_auth: crate::pg::AuthMode::Trust,
+            ..Default::default()
+        };
+        let cluster = ClusterState::new(cfg.clone());
+        let mut session = Session {
+            cluster,
+            cfg: StdArc::new(cfg),
+            registry: StdArc::new(tokio::sync::Mutex::new(HashMap::new())),
+            backends: HashMap::new(),
+            backend_stmt_hashes: HashMap::new(),
+            statements: HashMap::new(),
+            portals: HashMap::new(),
+            tx_status: b'I',
+            tx_pin: None,
+            listen_pin: None,
+            listen_lost: false,
+            consistency: Consistency::ReadYourWrites,
+            last_write_seq: 0,
+            session_sets: Vec::new(),
+            pending_tx_sets: Vec::new(),
+            tx_savepoints: Vec::new(),
+            tx_open: false,
+            backend_sets_applied: HashMap::new(),
+            start_params: BackendStartParams::default(),
+            pid: 688,
+            secret: 688,
+            spread_counter: 0,
+            attempt_saw_error: false,
+            awaiting_sync: None,
+            pending_sync_virtual: false,
+            auth_user: None,
+            read_only_role: false,
+        };
+
+        let msgs = vec![gw681_q(
+            "INSERT INTO t VALUES (1); INSERT INTO t VALUES (2)",
+        )];
+        let plan = session.plan_batch(&msgs);
+        let (mut client, server_end) = tokio::io::duplex(64 * 1024);
+        let (rd, mut wr) = tokio::io::split(server_end);
+        let mut rd = tokio::io::BufReader::new(rd);
+        let outcome = session
+            .attempt_on_node(0, &msgs, &plan, &mut rd, &mut wr, true)
+            .await;
+        assert!(
+            matches!(outcome, AttemptOutcome::Success),
+            "executed-then-refused batch must relay, not resend"
+        );
+        let mut buf = vec![0u8; 4096];
+        let n = tokio::time::timeout(Duration::from_secs(5), client.read(&mut buf))
+            .await
+            .expect("client read timed out")
+            .expect("client read");
+        let got = &buf[..n];
+        assert!(
+            got.windows(10).any(|w| w == b"INSERT 0 1"),
+            "CommandComplete relayed: {got:?}"
+        );
+        assert!(
+            got.windows(5).any(|w| w == b"25006"),
+            "25006 relayed verbatim: {got:?}"
+        );
+        assert!(got.contains(&b'Z'), "ReadyForQuery relayed: {got:?}");
+
+        // Positive control: refusal with nothing executed still
+        // suppresses for the leader retry (Bug #23 path intact).
+        let msgs2 = vec![gw681_q("INSERT INTO t VALUES (3)")];
+        let plan2 = session.plan_batch(&msgs2);
+        let outcome2 = session
+            .attempt_on_node(0, &msgs2, &plan2, &mut rd, &mut wr, true)
+            .await;
+        assert!(
+            matches!(outcome2, AttemptOutcome::RefusedNotLeader),
+            "unexecuted refused batch must still suppress"
+        );
+        let n2 = tokio::time::timeout(Duration::from_millis(300), client.read(&mut buf)).await;
+        assert!(
+            matches!(n2, Err(_) | Ok(Ok(0))),
+            "suppressed batch relays nothing, got {n2:?}"
+        );
+
+        drop(wr);
+        drop(rd);
+        drop(client);
+        server.abort();
     }
 }
