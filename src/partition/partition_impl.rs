@@ -1,15 +1,19 @@
 use super::*;
 
 /// File stamp captured at pair validation for the cached-pair
-/// currency check (#285): `(dev, ino, len, mtime)` per file. Length
-/// alone misses a same-length in-place rewrite of the mapped files
-/// (an external writer, a redo/append rewrite, or any other
+/// currency check (#285): `(dev, ino, len, mtime, ctime)` per file.
+/// Length alone misses a same-length in-place rewrite of the mapped
+/// files (an external writer, a redo/append rewrite, or any other
 /// `write()`-based edit bumps mtime on the same inode); the stamp
 /// separates those from an untouched pair at zero hot-path cost
-/// (the two stats already happen per cached-pair hit). A rewrite
-/// that preserves mtime (media bit-rot, a timestamp-resetting
-/// writer) is still only caught at cold open / `verify-data` /
-/// checksummed generations, exactly as before — see
+/// (the two stats already happen per cached-pair hit). `ctime`
+/// (round 2) additionally separates rewrites that restore mtime
+/// afterwards — `cp -p`, `rsync --inplace -a`, `utimensat` — because
+/// the kernel stamps ctime on the write and again on the utime
+/// call, and no user-space call can set ctime back. A rewrite that
+/// preserves both (media bit-rot, direct block writes) is still
+/// only caught at cold open / `verify-data` / checksummed
+/// generations, exactly as before — see
 /// [`Partition::var_pair_stamp_state`]. Zero on non-Unix except
 /// `len` (v1 is Linux-only; the length gate still applies there).
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -19,6 +23,8 @@ pub(super) struct VarPairFileStamp {
     len: u64,
     mtime_sec: i64,
     mtime_nsec: u32,
+    ctime_sec: i64,
+    ctime_nsec: u32,
 }
 
 fn var_pair_file_stamp(meta: &fs::Metadata) -> VarPairFileStamp {
@@ -31,6 +37,8 @@ fn var_pair_file_stamp(meta: &fs::Metadata) -> VarPairFileStamp {
             len: meta.len(),
             mtime_sec: meta.mtime(),
             mtime_nsec: meta.mtime_nsec() as u32,
+            ctime_sec: meta.ctime(),
+            ctime_nsec: meta.ctime_nsec() as u32,
         }
     }
     #[cfg(not(unix))]
@@ -40,6 +48,20 @@ fn var_pair_file_stamp(meta: &fs::Metadata) -> VarPairFileStamp {
             ..VarPairFileStamp::default()
         }
     }
+}
+
+/// Mutable cached-pair stamps (round 2): after a same-inode stamp
+/// move passes revalidation once, the stamps are refreshed to the
+/// probed values so a benign move (hard-link creation, append
+/// growth on a direct handle, chmod) does not re-walk the pair on
+/// every later read. `dense_dirty` latches once any in-place
+/// rewrite has been accepted: dense ids built from pre-rewrite
+/// bytes must stay degraded for this pair from then on.
+#[derive(Debug)]
+pub(super) struct VarPairStamps {
+    offsets: VarPairFileStamp,
+    blob: VarPairFileStamp,
+    dense_dirty: bool,
 }
 
 /// Currency verdict for a cached mmap pair (see
@@ -72,8 +94,10 @@ pub(super) struct VarPairMmap {
     dense: Option<Arc<crate::types::TextVarDenseOwned>>,
     /// Generation directory the pair was validated against.
     storage_dir: PathBuf,
-    offsets_stamp: VarPairFileStamp,
-    blob_stamp: VarPairFileStamp,
+    /// File stamps + dense-dirty latch, shared across clones so a
+    /// successful revalidation refreshes the currency verdict for
+    /// every handle sharing this pair (round 2).
+    stamps: Arc<Mutex<VarPairStamps>>,
 }
 
 /// Per-schema-index decoded column cells for encoded columns
@@ -1929,7 +1953,20 @@ impl Partition {
             }
             return Ok(Some(match cached {
                 Some(pair) => match self.var_pair_stamp_state(idx, pair) {
-                    VarPairStampState::Current => pair.clone(),
+                    (VarPairStampState::Current, _, _, dense_dirty) => {
+                        // Round 2: stamps match, but a previously
+                        // accepted in-place rewrite latched
+                        // `dense_dirty` — the dense ids predate the
+                        // mapped bytes and stay degraded.
+                        if dense_dirty {
+                            VarPairMmap {
+                                dense: None,
+                                ..pair.clone()
+                            }
+                        } else {
+                            pair.clone()
+                        }
+                    }
                     // #285: same inodes, different stamps — the mapped
                     // files were rewritten in place since validation
                     // (same-length edits included; the shared mmap
@@ -1940,10 +1977,20 @@ impl Partition {
                     // record) refuses loudly instead of silently
                     // decoding to a wrong string. A rewrite whose
                     // bytes still validate (a legitimate append
-                    // prefix, an exact-literal retarget) serves
-                    // normally, with the dense cache degraded below.
-                    VarPairStampState::ChangedInPlace => {
+                    // prefix, an exact-literal retarget, a hard-link
+                    // ctime move with unchanged bytes) serves
+                    // normally; the stamps are then refreshed to the
+                    // probed values and the dense cache latched
+                    // degraded, so the walk is paid once per rewrite,
+                    // not once per read (round 2).
+                    (VarPairStampState::ChangedInPlace, offsets_now, blob_now, _) => {
                         self.validate_cached_var_pair(idx, pair)?;
+                        {
+                            let mut stamps = crate::lock(&pair.stamps);
+                            stamps.offsets = offsets_now;
+                            stamps.blob = blob_now;
+                            stamps.dense_dirty = true;
+                        }
                         VarPairMmap {
                             dense: None,
                             ..pair.clone()
@@ -1958,7 +2005,7 @@ impl Partition {
                     // call. Engine paths never hit this:
                     // appends/seals/tier moves refresh the catalog
                     // template (fresh cells) first.
-                    VarPairStampState::ChangedOther => VarPairMmap {
+                    (VarPairStampState::ChangedOther, ..) => VarPairMmap {
                         dense: None,
                         ..pair.clone()
                     },
@@ -2011,8 +2058,8 @@ impl Partition {
                         // #285: stamp from the OPENED descriptor (the
                         // mapped inode), never path metadata — a
                         // same-length in-place rewrite after this
-                        // point moves mtime on this inode and the
-                        // cached-pair check below separates it.
+                        // point moves mtime/ctime on this inode and
+                        // the cached-pair check below separates it.
                         let offsets_stamp =
                             var_pair_file_stamp(&file.metadata().map_err(Error::Io)?);
                         let raw_mmap =
@@ -2146,8 +2193,11 @@ impl Partition {
                             blob: blob_mmap,
                             dense,
                             storage_dir: self.storage_dir.clone(),
-                            offsets_stamp,
-                            blob_stamp,
+                            stamps: Arc::new(Mutex::new(VarPairStamps {
+                                offsets: offsets_stamp,
+                                blob: blob_stamp,
+                                dense_dirty: false,
+                            })),
                         })
                     }
                 }
@@ -2177,17 +2227,33 @@ impl Partition {
     }
 
     /// Currency of the cached pair for `idx` against this handle's
-    /// generation directory and the file stamps captured at
-    /// validation time (round 3, #226, extended by #285). Two
-    /// metadata probes — the same stats the old length-only key
-    /// already paid per cached-pair hit, so the steady-state read
-    /// path gains no syscall and no walk.
-    fn var_pair_stamp_state(&self, idx: usize, pair: &VarPairMmap) -> VarPairStampState {
+    /// generation directory and the file stamps held for the pair
+    /// (round 3, #226; extended by #285 and round 2). Two metadata
+    /// probes — the same stats the old length-only key already paid
+    /// per cached-pair hit, so the steady-state read path gains no
+    /// syscall and no walk. Returns the verdict, the probed stamps
+    /// (for the caller's post-revalidation refresh), and the
+    /// dense-dirty latch.
+    fn var_pair_stamp_state(
+        &self,
+        idx: usize,
+        pair: &VarPairMmap,
+    ) -> (VarPairStampState, VarPairFileStamp, VarPairFileStamp, bool) {
+        let (recorded_offsets, recorded_blob, dense_dirty) = {
+            let stamps = crate::lock(&pair.stamps);
+            (stamps.offsets, stamps.blob, stamps.dense_dirty)
+        };
+        let missing = (
+            VarPairStampState::ChangedOther,
+            VarPairFileStamp::default(),
+            VarPairFileStamp::default(),
+            dense_dirty,
+        );
         if pair.storage_dir != self.storage_dir {
-            return VarPairStampState::ChangedOther;
+            return missing;
         }
         let Some(column) = self.schema.get(idx) else {
-            return VarPairStampState::ChangedOther;
+            return missing;
         };
         let offsets_path = self
             .storage_dir
@@ -2202,24 +2268,31 @@ impl Partition {
         let blob_now = fs::metadata(&blob_path)
             .map(|m| var_pair_file_stamp(&m))
             .unwrap_or_default();
-        if offsets_now == pair.offsets_stamp && blob_now == pair.blob_stamp {
-            return VarPairStampState::Current;
+        if offsets_now == recorded_offsets && blob_now == recorded_blob {
+            return (
+                VarPairStampState::Current,
+                offsets_now,
+                blob_now,
+                dense_dirty,
+            );
         }
-        // Same inodes, different stamps: the mapped files were
-        // rewritten in place (same-length edits included) and the
+        // Same inodes, different stamps: the mapped files changed on
+        // the same inode (same-length edits, append growth,
+        // metadata-only moves like hard-link creation) and the
         // shared mmap shows the new bytes — the caller revalidates
         // the cached content before serving it (#285). A replaced
-        // inode (rename publish, append growth past a fresh file)
-        // keeps the old self-consistent snapshot semantics.
+        // inode (rename publish) keeps the old self-consistent
+        // snapshot semantics and is never stamp-refreshed here.
         let same_offsets_inode =
-            offsets_now.dev == pair.offsets_stamp.dev && offsets_now.ino == pair.offsets_stamp.ino;
+            offsets_now.dev == recorded_offsets.dev && offsets_now.ino == recorded_offsets.ino;
         let same_blob_inode =
-            blob_now.dev == pair.blob_stamp.dev && blob_now.ino == pair.blob_stamp.ino;
-        if same_offsets_inode && same_blob_inode {
+            blob_now.dev == recorded_blob.dev && blob_now.ino == recorded_blob.ino;
+        let state = if same_offsets_inode && same_blob_inode {
             VarPairStampState::ChangedInPlace
         } else {
             VarPairStampState::ChangedOther
-        }
+        };
+        (state, offsets_now, blob_now, dense_dirty)
     }
 
     /// #285: re-run the pair validation walk over a cached pair

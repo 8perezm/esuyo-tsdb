@@ -155,11 +155,14 @@ fn text_var_dense_cache_degrades_on_inplace_growth() {
 
 /// #285: a same-length in-place rewrite of `txt~var` under a primed
 /// cached pair must refuse loudly on the next read — not silently
-/// decode the patched dictionary reference. N=3 cases: clean read,
-/// valid in-place retarget to another exact literal (served), and
-/// corrupt in-place retarget to an interior `0x01` byte of a literal
-/// (refused `CorruptColumnFile`). The valid-retarget case is the
-/// control proving the stamp change alone does not false-refuse.
+/// decode the patched dictionary reference. N=6 cases: clean read,
+/// valid in-place retarget to another exact literal (served), corrupt
+/// in-place retarget to an interior `0x01` byte of a literal
+/// (refused `CorruptColumnFile`), the same two retargets with mtime
+/// restored afterwards (`cp -p` shape, round 2 — ctime separates
+/// them), and a benign hard-link ctime move (served, dense degraded,
+/// no false refusal). The valid-retarget cases are the controls
+/// proving a stamp change alone does not false-refuse.
 #[test]
 fn text_var_cached_pair_revalidates_after_same_length_inplace_edit_285() {
     use std::io::{Seek, SeekFrom, Write as _};
@@ -273,7 +276,93 @@ fn text_var_cached_pair_revalidates_after_same_length_inplace_edit_285() {
         }
         other => panic!("case 2: expected CorruptColumnFile after in-place patch, got {other:?}"),
     }
-    eprintln!("text_var_cached_pair_revalidates_after_same_length_inplace_edit_285: N=3 cases");
+
+    // Round 2 (reviewer blocker): same-length retarget with mtime
+    // restored afterwards — the `cp -p` / `rsync --inplace -a` /
+    // `utime` shape. mtime is back at the captured value, so only
+    // ctime separates the rewrite; the kernel moves ctime on both
+    // the write and the utime call, and no user-space call can
+    // restore it. On the round-1 stamp this case decoded 'b'.
+    fn patch_ref_restore_mtime(part_root: &Path, target: u32, len: u32) {
+        use std::io::{Seek, SeekFrom, Write as _};
+        std::thread::sleep(std::time::Duration::from_millis(25));
+        let path = part_root.join("txt~var");
+        let orig_mtime = fs::metadata(&path)
+            .expect("stat blob")
+            .modified()
+            .expect("blob mtime");
+        let mut f = fs::OpenOptions::new()
+            .write(true)
+            .open(&path)
+            .expect("open blob for patch");
+        f.seek(SeekFrom::Start(4 + 1)).expect("seek ref");
+        f.write_all(&target.to_le_bytes()).expect("write target");
+        f.write_all(&len.to_le_bytes()).expect("write len");
+        f.sync_all().expect("sync patch");
+        f.set_times(std::fs::FileTimes::new().set_modified(orig_mtime))
+            .expect("restore mtime");
+    }
+
+    // Case 3 (corrupt, mtime restored): must refuse via ctime.
+    let (_dir, part) = build();
+    assert_eq!(
+        decode_row1(&part).expect("prime read"),
+        Some("a\u{1}b".to_string())
+    );
+    patch_ref_restore_mtime(&part.path, 2, 1);
+    match decode_row1(&part) {
+        Err(Error::CorruptColumnFile(msg)) => {
+            assert!(
+                msg.contains("changed in place") || msg.contains("exact literal"),
+                "case 3 refusal must name the in-place change: {msg}"
+            );
+        }
+        other => {
+            panic!("case 3: expected CorruptColumnFile after same-mtime patch, got {other:?}")
+        }
+    }
+
+    // Case 4 (valid, mtime restored): exact-literal retarget served.
+    let (_dir, part) = build();
+    assert_eq!(
+        decode_row1(&part).expect("prime read"),
+        Some("a\u{1}b".to_string())
+    );
+    patch_ref_restore_mtime(&part.path, 13, 2);
+    assert_eq!(
+        decode_row1(&part).expect("valid same-mtime retarget must serve"),
+        Some("bb".to_string()),
+        "case 4 valid same-mtime retarget"
+    );
+
+    // Case 5 (benign ctime move): creating a hard link to the blob
+    // moves ctime (link count) with bytes unchanged — the staging /
+    // alter-build shape. Reads must serve (no false refusal), with
+    // the dense cache degraded after the one revalidation, and keep
+    // serving after the link is removed (another ctime move).
+    let (_dir, part) = build();
+    match part.column("txt").expect("prime read") {
+        ColumnSlice::TextVar { dense: Some(_), .. } => {}
+        other => panic!("case 5: expected dense ids on first read, got {other:?}"),
+    }
+    let link_path = part.path.join("txt~var.link");
+    fs::hard_link(part.path.join("txt~var"), &link_path).expect("hard link blob");
+    assert_eq!(
+        decode_row1(&part).expect("read after hard link"),
+        Some("a\u{1}b".to_string()),
+        "case 5 hard-link ctime move must serve"
+    );
+    match part.column("txt").expect("read after hard link") {
+        ColumnSlice::TextVar { dense: None, .. } => {}
+        other => panic!("case 5: expected dense degraded after stamp move, got {other:?}"),
+    }
+    fs::remove_file(&link_path).expect("unlink blob link");
+    assert_eq!(
+        decode_row1(&part).expect("read after unlink"),
+        Some("a\u{1}b".to_string()),
+        "case 5 unlink ctime move must serve"
+    );
+    eprintln!("text_var_cached_pair_revalidates_after_same_length_inplace_edit_285: N=6 cases");
 }
 
 /// #458/#464/#470 registry protocol: the atomic check-and-mark,
