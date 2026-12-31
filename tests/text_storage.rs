@@ -20,21 +20,45 @@ fn one(engine: &Engine, sql: &str) -> Option<String> {
     rows[0][0].clone()
 }
 
-fn find_file(root: &std::path::Path, name: &str) -> Option<std::path::PathBuf> {
-    fn walk(dir: &std::path::Path, name: &str) -> Option<std::path::PathBuf> {
-        for entry in std::fs::read_dir(dir).ok()?.flatten() {
-            let path = entry.path();
-            if path.is_dir() {
-                if let Some(found) = walk(&path, name) {
-                    return Some(found);
-                }
-            } else if path.file_name().is_some_and(|n| n == name) {
-                return Some(path);
-            }
-        }
-        None
+/// Pick one of `matches` deterministically (#679): directory
+/// order is not portable — on a real disk the first entry is
+/// often the empty `1970.01.01` schema-stamp partition, while
+/// in shared memory the data partition happened to come first
+/// and these tests passed. Prefer a real partition over the
+/// schema stamp, a non-empty file over a zero-length one, and
+/// the greatest path (newest partition/generation) among the
+/// rest. When only stamp/empty matches exist they are returned
+/// unchanged, so existence checks behave exactly as before.
+fn pick_file(matches: Vec<std::path::PathBuf>) -> Option<std::path::PathBuf> {
+    if matches.is_empty() {
+        return None;
     }
-    walk(root, name)
+    let mut sorted = matches;
+    sorted.sort();
+    let stamp = std::ffi::OsStr::new("1970.01.01");
+    let non_stamp: Vec<std::path::PathBuf> = sorted
+        .iter()
+        .filter(|p| !p.components().any(|c| c.as_os_str() == stamp))
+        .cloned()
+        .collect();
+    let mut pool = if non_stamp.is_empty() {
+        sorted
+    } else {
+        non_stamp
+    };
+    let non_empty: Vec<std::path::PathBuf> = pool
+        .iter()
+        .filter(|p| std::fs::metadata(p).is_ok_and(|m| m.len() > 0))
+        .cloned()
+        .collect();
+    if !non_empty.is_empty() {
+        pool = non_empty;
+    }
+    pool.into_iter().last()
+}
+
+fn find_file(root: &std::path::Path, name: &str) -> Option<std::path::PathBuf> {
+    pick_file(find_files(root, name))
 }
 
 #[test]
@@ -2307,6 +2331,7 @@ fn find_all_files(root: &std::path::Path, name: &str) -> Vec<std::path::PathBuf>
     }
     let mut out = Vec::new();
     walk(root, name, &mut out);
+    out.sort();
     out
 }
 
