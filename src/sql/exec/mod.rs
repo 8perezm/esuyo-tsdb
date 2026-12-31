@@ -306,9 +306,9 @@ pub(crate) use self::copy::CopyTxState;
 use self::core::any_layout_inflight;
 use self::core::apply_offset_limit;
 #[cfg(any(test, feature = "fault-inject"))]
-pub use self::core::arm_on_conflict_pause_after;
+pub use self::core::arm_delete_using_pause_after;
 #[cfg(any(test, feature = "fault-inject"))]
-pub use self::core::arm_per_row_pause_after;
+pub use self::core::arm_on_conflict_pause_after;
 #[cfg(any(test, feature = "fault-inject"))]
 pub use self::core::arm_query_pause_for_token;
 #[cfg(any(test, feature = "fault-inject"))]
@@ -317,6 +317,10 @@ pub use self::core::arm_query_pause_next;
 pub use self::core::arm_query_pause_next_for_engine;
 #[cfg(any(test, feature = "fault-inject"))]
 pub use self::core::arm_query_pause_next_wait_for_seq;
+#[cfg(any(test, feature = "fault-inject"))]
+pub use self::core::arm_truncate_pause_after;
+#[cfg(any(test, feature = "fault-inject"))]
+pub use self::core::arm_update_from_pause_after;
 #[cfg(feature = "fault-inject")]
 pub(crate) use self::core::bars_fastpath_enabled;
 #[cfg(feature = "fault-inject")]
@@ -340,6 +344,9 @@ use self::core::count_filtered;
 use self::core::dates_with_physical_rows;
 use self::core::decode_symbol_text;
 use self::core::def_needs_i128;
+pub(crate) use self::core::delete_using_pause_checkpoint;
+#[cfg(any(test, feature = "fault-inject"))]
+pub use self::core::delete_using_pause_reached;
 use self::core::dense_slot_path_worth_prefix;
 use self::core::designated_col_ty;
 use self::core::div_round_i128;
@@ -392,9 +399,6 @@ use self::core::overflow_msg;
 use self::core::park_at_query_pause;
 use self::core::parse_bool_text;
 pub(crate) use self::core::per_row_applied_failure;
-pub(crate) use self::core::per_row_pause_checkpoint;
-#[cfg(any(test, feature = "fault-inject"))]
-pub use self::core::per_row_pause_reached;
 use self::core::push_numeric16;
 use self::core::push_numeric8;
 use self::core::push_range_tasks;
@@ -407,11 +411,15 @@ pub use self::core::query_pause_reached;
 use self::core::raise_lo;
 pub(crate) use self::core::reject_serial_in_raft;
 #[cfg(any(test, feature = "fault-inject"))]
+pub use self::core::release_delete_using_pause;
+#[cfg(any(test, feature = "fault-inject"))]
 pub use self::core::release_on_conflict_pause;
 #[cfg(any(test, feature = "fault-inject"))]
-pub use self::core::release_per_row_pause;
-#[cfg(any(test, feature = "fault-inject"))]
 pub use self::core::release_query_pause;
+#[cfg(any(test, feature = "fault-inject"))]
+pub use self::core::release_truncate_pause;
+#[cfg(any(test, feature = "fault-inject"))]
+pub use self::core::release_update_from_pause;
 #[cfg(feature = "fault-inject")]
 pub use self::core::reset_bars_fastpath_hits;
 use self::core::rev_cmp_local;
@@ -436,7 +444,13 @@ use self::core::symbol_slice_to_column;
 pub(crate) use self::core::text_var_at;
 #[cfg(feature = "server")]
 use self::core::tick_row_estimate;
+pub(crate) use self::core::truncate_pause_checkpoint;
+#[cfg(any(test, feature = "fault-inject"))]
+pub use self::core::truncate_pause_reached;
 use self::core::unique_constraint_index_defs;
+pub(crate) use self::core::update_from_pause_checkpoint;
+#[cfg(any(test, feature = "fault-inject"))]
+pub use self::core::update_from_pause_reached;
 use self::core::value_as_f64;
 pub(crate) use self::core::var_decimal_at;
 use self::core::widen_int;

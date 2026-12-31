@@ -20,7 +20,7 @@
 //! * P6 every code is classified: `CLASSIFICATION_TABLE` below is the
 //!   one table (code -> retry-safe or not); a code seen but not listed
 //!   fails the run, and the table must agree with the retry table in
-//!   `docs/src/content/docs/docs/reference/error-codes.mdx`.
+//!   `services/website/src/content/docs/docs/reference/error-codes.mdx`.
 //!
 //! Every row carries `(case_id, stmt_id, row_id)` so effects are
 //! countable; UPDATE increments `cnt` so a double apply shows as 2.
@@ -177,7 +177,7 @@ fn classify_wire(code: &str, message: &str) -> Result<RetryClass, String> {
         return Ok(RetryClass::NotRetrySafe);
     }
     Err(format!(
-        "P6: SQLSTATE {code} seen but not in classification table (message: {message})"
+        "P6: SQLSTATE {code} seen but not in classification table (message: {message}) [repro: cargo test --all-features --test write_outcomes]"
     ))
 }
 
@@ -313,10 +313,10 @@ fn check_docs_agreement(docs: &str) -> Result<usize, String> {
 fn classification_table_agrees_with_docs() {
     let path = concat!(
         env!("CARGO_MANIFEST_DIR"),
-        "/docs/src/content/docs/docs/reference/error-codes.mdx"
+        "/services/website/src/content/docs/docs/reference/error-codes.mdx"
     );
     let docs = std::fs::read_to_string(path).expect("read error-codes.mdx");
-    let n = check_docs_agreement(&docs).expect("classification table must agree with docs");
+    let n = check_docs_agreement(&docs).expect("classification table must agree with docs [repro: cargo test --all-features --test write_outcomes classification_table_agrees_with_docs]");
     assert!(n > 0, "docs agreement checked zero rows");
     eprintln!("CLASSIFICATION_DOCS_AGREEMENT rows={n}");
 }
@@ -364,13 +364,18 @@ fn sorted_counts(obs: &[RowKey]) -> BTreeMap<RowKey, usize> {
     m
 }
 
+/// D1: every violation message carries one reproducing command.
+fn viol(msg: String) -> String {
+    format!("{msg} [repro: cargo test --all-features --test write_outcomes]")
+}
+
 /// P1: a retry-safe failure left nothing of this (case, stmt) behind.
 fn check_no_effect(obs: &[RowKey], case: i64, stmt: i64) -> Result<(), String> {
     let left = obs.iter().filter(|k| k.0 == case && k.1 == stmt).count();
     if left > 0 {
-        return Err(format!(
+        return Err(viol(format!(
             "P1: retry-safe failure but {left} row(s) of case={case} stmt={stmt} exist"
-        ));
+        )));
     }
     Ok(())
 }
@@ -380,7 +385,7 @@ fn check_exactly_once(obs: &[RowKey], expected: &[RowKey]) -> Result<(), String>
     let got = sorted_counts(obs);
     for (k, c) in &got {
         if *c > 1 {
-            return Err(format!("P2: row {k:?} applied {c} times (duplicate)"));
+            return Err(viol(format!("P2: row {k:?} applied {c} times (duplicate)")));
         }
     }
     let got_set: BTreeSet<RowKey> = got.keys().copied().collect();
@@ -388,11 +393,11 @@ fn check_exactly_once(obs: &[RowKey], expected: &[RowKey]) -> Result<(), String>
     if got_set != want_set {
         let missing: Vec<_> = want_set.difference(&got_set).take(5).collect();
         let extra: Vec<_> = got_set.difference(&want_set).take(5).collect();
-        return Err(format!(
+        return Err(viol(format!(
             "P2: row set mismatch (missing={missing:?} extra={extra:?}; got {} want {})",
             got_set.len(),
             want_set.len()
-        ));
+        )));
     }
     Ok(())
 }
@@ -403,21 +408,21 @@ fn check_at_most_once(obs: &[RowKey], attempted: &[RowKey], atomic: bool) -> Res
     let got = sorted_counts(obs);
     for (k, c) in &got {
         if *c > 1 {
-            return Err(format!(
+            return Err(viol(format!(
                 "P3: row {k:?} applied {c} times (>1 after unknown outcome)"
-            ));
+            )));
         }
         if !attempted.contains(k) {
-            return Err(format!("P3: unattempted row {k:?} appeared"));
+            return Err(viol(format!("P3: unattempted row {k:?} appeared")));
         }
     }
     if atomic {
         let present = attempted.iter().filter(|k| got.contains_key(k)).count();
         if present != 0 && present != attempted.len() {
-            return Err(format!(
+            return Err(viol(format!(
                 "P3: atomic statement half-applied ({present} of {} rows)",
                 attempted.len()
-            ));
+            )));
         }
     }
     Ok(())
@@ -431,9 +436,9 @@ fn check_counter(obs: &[(RowKey, i64)], key: RowKey, expect: i64) -> Result<(), 
         .map(|(_, v)| *v)
         .collect();
     if vals.len() != 1 || vals[0] != expect {
-        return Err(format!(
+        return Err(viol(format!(
             "P3/counter: row {key:?} cnt values {vals:?}, want exactly [{expect}]"
-        ));
+        )));
     }
     Ok(())
 }
@@ -443,12 +448,12 @@ fn check_nodes_agree(snaps: &[Vec<RowKey>]) -> Result<(), String> {
     let sets: Vec<BTreeSet<RowKey>> = snaps.iter().map(|s| s.iter().copied().collect()).collect();
     for (i, s) in sets.iter().enumerate().skip(1) {
         if *s != sets[0] {
-            return Err(format!(
+            return Err(viol(format!(
                 "P5: node 0 and node {i} disagree ({} vs {} rows; symmetric diff {})",
                 sets[0].len(),
                 s.len(),
                 sets[0].symmetric_difference(s).count()
-            ));
+            )));
         }
     }
     Ok(())
@@ -531,7 +536,7 @@ fn require_fired(op: &str, route: &str, fault: &str, fired: bool) {
     matrix(op, route, fault, fired);
     assert!(
         fired,
-        "NOT COVERED: op={op} route={route} fault={fault} never fired"
+        "NOT COVERED: op={op} route={route} fault={fault} never fired [repro: cargo test --all-features --test write_outcomes]"
     );
 }
 
@@ -875,8 +880,7 @@ fn delete_faults_before_and_after_log_p1_p3() {
             "delete",
             "cluster-leader",
             "delete-fault-before-log",
-            err.to_string().contains("injected")
-                || engine_rows(&engine, "SELECT COUNT(*) FROM wo").len() == 1,
+            err.to_string().contains("injected"),
         );
         assert_eq!(
             observed(&engine, 6, 1).len(),
@@ -1066,9 +1070,9 @@ fn update_from_cancel_after_applied_is_40003() {
         std::sync::Arc::clone(&engine),
         "UPDATE t40 SET v = s40.nv FROM s40 WHERE s40.id = t40.id",
         3,
-        esuyo_tsdb::arm_per_row_pause_after,
-        esuyo_tsdb::per_row_pause_reached,
-        esuyo_tsdb::release_per_row_pause,
+        esuyo_tsdb::arm_update_from_pause_after,
+        esuyo_tsdb::update_from_pause_reached,
+        esuyo_tsdb::release_update_from_pause,
     );
     let (code, class) = classify_engine_error(&err).expect("classify UPDATE FROM cancel");
     let applied = count_long(&engine, "SELECT count(*) FROM t40 WHERE v = id * 100");
@@ -1109,9 +1113,9 @@ fn delete_using_cancel_after_applied_is_40003() {
         std::sync::Arc::clone(&engine),
         "DELETE FROM t41 USING s41 WHERE s41.id = t41.id",
         3,
-        esuyo_tsdb::arm_per_row_pause_after,
-        esuyo_tsdb::per_row_pause_reached,
-        esuyo_tsdb::release_per_row_pause,
+        esuyo_tsdb::arm_delete_using_pause_after,
+        esuyo_tsdb::delete_using_pause_reached,
+        esuyo_tsdb::release_delete_using_pause,
     );
     let (code, class) = classify_engine_error(&err).expect("classify DELETE USING cancel");
     let remaining = count_long(&engine, "SELECT count(*) FROM t41");
@@ -1191,9 +1195,9 @@ fn truncate_multi_cancel_after_first_table_is_40003() {
         std::sync::Arc::clone(&engine),
         "TRUNCATE TABLE t43a, t43b, t43c",
         1,
-        esuyo_tsdb::arm_per_row_pause_after,
-        esuyo_tsdb::per_row_pause_reached,
-        esuyo_tsdb::release_per_row_pause,
+        esuyo_tsdb::arm_truncate_pause_after,
+        esuyo_tsdb::truncate_pause_reached,
+        esuyo_tsdb::release_truncate_pause,
     );
     let (code, class) = classify_engine_error(&err).expect("classify TRUNCATE cancel");
     let a = count_long(&engine, "SELECT count(*) FROM t43a");
@@ -1972,10 +1976,26 @@ mod pipeline {
         (server.local_addr(), server, engine)
     }
 
+    /// Serialise raw-pipeline tests against the shared insert-many
+    /// pause one-shot (round 3 F5): a concurrent pipeline crossing a
+    /// 32-set boundary would otherwise consume a park armed by the
+    /// cancel tests.
+    #[cfg(feature = "fault-inject")]
+    fn pipeline_guard() -> Option<std::sync::MutexGuard<'static, ()>> {
+        Some(fault_lock())
+    }
+
+    #[cfg(not(feature = "fault-inject"))]
+    fn pipeline_guard() -> Option<std::sync::MutexGuard<'static, ()>> {
+        None
+    }
+
     /// P2: pipelined batches straddling the 32-set internal chunk
     /// boundary all land exactly once with one complete per set.
     #[tokio::test(flavor = "multi_thread")]
+    #[allow(clippy::await_holding_lock)]
     async fn pipelined_insert_sizes_straddling_chunk_boundary_p2() {
+        let _g = pipeline_guard();
         let dir = tempfile::tempdir().expect("tempdir");
         let (addr, server, engine) = start_disk_server(dir.path()).await;
         let mut stream = raw_connect(addr).await;
@@ -1997,7 +2017,9 @@ mod pipeline {
     /// 100 commits the acked prefix (47 completes) and fails with a
     /// not-retry-safe code — never a retry-safe one.
     #[tokio::test(flavor = "multi_thread")]
+    #[allow(clippy::await_holding_lock)]
     async fn pipelined_insert_bad_param_prefix_not_retry_safe() {
+        let _g = pipeline_guard();
         let dir = tempfile::tempdir().expect("tempdir");
         let (addr, server, engine) = start_disk_server(dir.path()).await;
         let mut stream = raw_connect(addr).await;

@@ -37,6 +37,7 @@ import datetime
 import os
 import pathlib
 import random
+import re
 import shutil
 import subprocess
 import sys
@@ -47,7 +48,7 @@ sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent))
 import chaos_util as cu  # noqa: E402
 
 REPO = pathlib.Path(__file__).resolve().parent.parent
-DOCS = REPO / "docs/src/content/docs/docs/reference/error-codes.mdx"
+DOCS = REPO / "services/website/src/content/docs/docs/reference/error-codes.mdx"
 BASE_TS = "2026-12-11 10:00:00"
 
 RETRY_SAFE, UNKNOWN, NOT_RETRY = "retry-safe", "unknown", "not-retry-safe"
@@ -170,8 +171,14 @@ class Oracle:
         self.alive = {}
         self.violations = []
         self.unknown_stmts = []  # dicts: rows, atomic, kind, adopt fn tag
+        # D1: every violation is stamped with one reproducing command.
+        self.ctx_base = ""
+        self.ctx_detail = ""
 
     def fail(self, msg):
+        if self.ctx_base:
+            detail = f" | {self.ctx_detail}" if self.ctx_detail else ""
+            msg = f"{msg} [repro: {self.ctx_base}{detail}]"
         self.violations.append(msg)
         print(f"  VIOLATION: {msg}", flush=True)
 
@@ -192,6 +199,27 @@ class Oracle:
             self.fail(f"P1 {tag}: failed statement changed {len(bad)} row(s), e.g. {bad[:3]}")
             return False
         return True
+
+    def check_pipeline_acks(self, obs_counter, rows, acked, tag):
+        """P2 for pipelines: the acknowledged executes must be exactly
+        the present rows, as a prefix, each once. `acked` is the count
+        the client actually received (CommandCompletes), when known."""
+        bad = False
+        dups = [r for r in rows if obs_counter.get(r, 0) > 1]
+        if dups:
+            self.fail(f"P2 {tag}: pipeline row applied >1 time after ack: {dups[:3]}")
+            bad = True
+        present = [r for r in rows if obs_counter.get(r, 0) > 0]
+        if present != rows[:len(present)]:
+            self.fail(f"P2 {tag}: present pipeline rows are not the acked prefix "
+                      f"(present={len(present)}, first missing/nonprefix at "
+                      f"{[r for r in rows[:len(present)] if r not in present][:1]})")
+            bad = True
+        if acked is not None and len(present) != acked:
+            self.fail(f"P2 {tag}: {acked} execute(s) acknowledged but "
+                      f"{len(present)} row(s) present")
+            bad = True
+        return not bad
 
     # --- adoption of unknown outcomes --------------------------------
     def adopt_unknown_insert(self, obs_counter, rows, atomic, tag):
@@ -269,6 +297,10 @@ def oracle_self_test():
     o4.alive = {rows[0]: 0}
     o4.adopt_unknown_update({rows[0]: 5}, [rows[0]], "selftest")
     fired(bool(o4.violations), "P3 counter jump")
+    o5 = Oracle()
+    fired(not o5.check_pipeline_acks(
+        collections.Counter({rows[0]: 1}), rows, 3, "selftest"),
+        "P2 pipeline acked-vs-present")
     # classification negative + docs tamper negative
     n += 1
     try:
@@ -519,6 +551,10 @@ class Runner:
         self.case_seq = 0
         self.seq_values = {}
         self.seed = seed
+        self._cur_route = ""
+        self.oracle.ctx_base = (
+            f"python3 scripts/write_outcomes.py --mode {mode} --seed {seed} "
+            f"--minutes {minutes} --workdir {workdir}")
         self.single = None
         self.cluster = None
         import psycopg  # noqa: F401  (fail early with a clear error)
@@ -526,6 +562,8 @@ class Runner:
 
     def next_case(self):
         self.case_seq += 1
+        self.oracle.ctx_detail = (
+            f"route={getattr(self, '_cur_route', '')} case={self.case_seq}")
         return self.case_seq
 
     def connect(self, port, autocommit=True):
@@ -576,27 +614,38 @@ class Runner:
 
         `rows` are the RowKeys the statement would create (insert-like)
         or affect. Returns outcome string: acked|retry-safe|unknown|error.
+        `fired` for a fault cell is observed evidence only: a timeout
+        cell fires iff a 57014 (or a 40003 converted from one) was
+        actually seen; configuring a timeout that never triggers an
+        error does not fire the cell.
         """
         port = self.route_port(route)
         own_conn = conn is None
+        marked = False
+
+        def mark_once(fired):
+            nonlocal marked
+            if not marked:
+                marked = True
+                self.mark(op, route, fault, fired)
+
         try:
             c = conn or self.connect(port)
             try:
                 if timeout_ms:
                     c.execute(f"SET statement_timeout = '{timeout_ms}ms'")
                 c.execute(sql)
-                # clean ack: adopt into the mirror and finish
+                # clean ack: the configured fault (if any) never fired
                 self._adopt_acked(rows, adopt, sql)
-                self.mark(op, route, fault, fault != "none")
+                mark_once(False)
                 return "acked"
             except Exception as e:
                 code = getattr(e, "sqlstate", None) or ""
                 msg = e.diag.message_primary if getattr(e, "diag", None) else str(e)
+                fired_timeout = code == "57014"
                 cls = classify(code, msg)
                 outcome = "retry-safe" if cls == RETRY_SAFE else (
                     "unknown" if cls == UNKNOWN else "error")
-                if outcome == "acked-error":
-                    outcome = "error"
                 print(f"  {op} route={route} fault={fault} -> code={code or 'conn-lost'} "
                       f"class={cls} msg={msg[:120]}", flush=True)
                 if timeout_ms:
@@ -608,14 +657,13 @@ class Runner:
                 if outcome == "retry-safe" and retry:
                     obs, ocnts = self.leader_observed(route)
                     if adopt == "insert":
-                        ok = self.oracle.check_no_effect(obs, rows, f"{op}/{route}")
+                        self.oracle.check_no_effect(obs, rows, f"{op}/{route}")
                     else:
-                        ok = self.oracle.check_unchanged(obs, ocnts, rows, f"{op}/{route}")
+                        self.oracle.check_unchanged(obs, ocnts, rows, f"{op}/{route}")
                     # #688 is fixed: a retry-safe code after a
                     # committed prefix is an oracle violation (the
-                    # check_no_effect above already recorded it).
-                    _ = ok
-                    self.mark(op, route, fault, fault != "none")
+                    # check above already recorded it).
+                    mark_once(fired_timeout)
                     try:
                         # fresh timeout budget for the retry itself
                         c.execute(sql)
@@ -631,6 +679,8 @@ class Runner:
                         self.oracle.check_no_effect(obs, rows, f"{op}/{route}")
                     else:
                         self.oracle.check_unchanged(obs, ocnts, rows, f"{op}/{route}")
+                    mark_once(fired_timeout)
+                    return "retry-safe"
                 if outcome == "unknown":
                     obs, cnts = self.leader_observed(route)
                     if adopt == "insert":
@@ -639,7 +689,7 @@ class Runner:
                         self.oracle.adopt_unknown_update(cnts, rows, f"{op}/{route}")
                     elif adopt == "delete":
                         self.oracle.adopt_unknown_delete(obs, rows, atomic, f"{op}/{route}")
-                    self.mark(op, route, fault, True)
+                    mark_once(code in ("57014", "40003"))
                     return "unknown"
                 if outcome == "error":
                     # Not-retry-safe deterministic errors: insert-like
@@ -660,15 +710,17 @@ class Runner:
                         else:
                             self.oracle.check_unchanged(obs, ocnts, rows,
                                                         f"{op}/{route} (error)")
-                    self.mark(op, route, fault, fault != "none")
+                    mark_once(False)
                     return "error"
+                # retry succeeded above
                 self._adopt_acked(rows, adopt, sql)
-                self.mark(op, route, fault, fault != "none")
+                mark_once(fired_timeout)
                 return "acked"
             finally:
                 if own_conn:
                     c.close()
         except ValueError as e:
+            mark_once(False)
             self.oracle.fail(str(e))
             raise
 
@@ -698,45 +750,90 @@ class Runner:
         return outcome
 
     def op_pipeline(self, route):
-        """Pipelined batch (#688 shape): 300 executes, small timeout."""
+        """Pipelined batch (#688 shape): 600 executes, small timeout.
+
+        The acknowledged-execute count is taken from the server's own
+        error message on failure ("N execute(s) committed before the
+        failure") and reconciled against the rows actually present;
+        on a clean ack every execute was acknowledged. Every exit
+        path marks the cell exactly once, with `fired` set only when
+        a 57014/40003 was actually observed.
+        """
         case = self.next_case()
         n = 600
         timeout = self.rng.choice([3, 5, 8, 12, 20, 30])
         port = self.route_port(route)
+        rows_all = row_keys(case, 1, n)
         fired = False
+        outcome = "error"
         try:
             with self.connect(port) as conn:
                 with conn.cursor() as cur:
                     cur.execute(f"SET statement_timeout = '{timeout}ms'")
-                    try:
+
+                    def send():
                         with conn.pipeline():
                             for r in range(n):
                                 cur.execute(
                                     "INSERT INTO wo (ts, sym, case_id, stmt_id, row_id, cnt) VALUES "
                                     f"('{BASE_TS}','S{r % 7}',{case},1,{r},0)")
+
+                    try:
+                        send()
                         outcome = "acked"
                     except Exception as e:
                         code = getattr(e, "sqlstate", None) or ""
                         msg = e.diag.message_primary if getattr(e, "diag", None) else str(e)
-                        cls = classify(code, msg)
-                        # The timeout fired whether it surfaces as
-                        # 57014 (nothing applied yet) or 40003 (a
-                        # prefix committed, #688 F3).
                         fired = code in ("57014", "40003")
+                        cls = classify(code, msg)
+                        m = re.search(r"(\d+) execute\(s\) committed", msg)
+                        acked = int(m.group(1)) if m else None
                         obs, _ = self.leader_observed(route)
-                        present = sum(1 for r in row_keys(case, 1, n)
-                                      if obs.get(r, 0) > 0)
+                        present_rows = [r for r in rows_all if obs.get(r, 0) > 0]
+                        present = len(present_rows)
                         print(f"  pipeline route={route} timeout={timeout}ms code={code} "
-                              f"class={cls} present={present}/{n}", flush=True)
-                        if cls == RETRY_SAFE and present > 0:
-                            self.oracle.fail(
-                                f"P1 insert-pipeline route={route} timeout={timeout}ms "
-                                f"code={code} present={present}/{n} (retry-safe after prefix)")
-                            return "error"
-                        if cls == UNKNOWN:
-                            self.oracle.adopt_unknown_insert(obs, row_keys(case, 1, n),
-                                                             False, "pipeline")
-                        outcome = "error"
+                              f"class={cls} acked={acked} present={present}/{n}", flush=True)
+                        if cls == RETRY_SAFE:
+                            if present > 0 or (acked or 0) > 0:
+                                self.oracle.fail(
+                                    f"P1 insert-pipeline route={route} timeout={timeout}ms "
+                                    f"code={code} acked={acked} present={present}/{n} "
+                                    f"(retry-safe after prefix)")
+                                outcome = "error"
+                            else:
+                                # P4: nothing applied, so resending the
+                                # whole pipeline is safe. Fresh budget.
+                                try:
+                                    cur.execute("SET statement_timeout = 0")
+                                except Exception:
+                                    pass
+                                try:
+                                    send()
+                                    outcome = "acked"
+                                except Exception as e2:
+                                    code2 = getattr(e2, "sqlstate", None) or ""
+                                    self.oracle.fail(
+                                        f"P4 insert-pipeline route={route}: retry after "
+                                        f"retry-safe failed again code={code2}")
+                                    outcome = "error"
+                        elif cls == UNKNOWN:
+                            if code == "40003" and acked is None:
+                                self.oracle.fail(
+                                    f"P2 insert-pipeline route={route}: 40003 without an "
+                                    f"acknowledged-execute count (msg={msg[:80]!r}); "
+                                    f"present={present}/{n} cannot be reconciled")
+                            elif acked is not None:
+                                self.oracle.check_pipeline_acks(
+                                    obs, rows_all, acked, "pipeline")
+                            self.oracle.adopt_unknown_insert(obs, rows_all, False, "pipeline")
+                            outcome = "unknown"
+                        else:
+                            if acked is not None:
+                                self.oracle.check_pipeline_acks(
+                                    obs, rows_all, acked, "pipeline")
+                            for r in present_rows:
+                                self.oracle.alive[r] = 0
+                            outcome = "error"
                     finally:
                         try:
                             cur.execute("SET statement_timeout = 0")
@@ -746,11 +843,12 @@ class Runner:
             raise
         except Exception as e:
             self.oracle.fail(f"pipeline {route}: {e}")
-            return "error"
+            outcome = "error"
+        finally:
+            self.mark("insert-pipeline", route, "statement-timeout", fired)
         if outcome == "acked":
-            for r in row_keys(case, 1, n):
+            for r in rows_all:
                 self.oracle.alive[r] = 0
-        self.mark("insert-pipeline", route, "statement-timeout", fired)
         return outcome
 
     def op_copy(self, route, fault):
@@ -899,8 +997,12 @@ class Runner:
             msg = e.diag.message_primary if getattr(e, "diag", None) else str(e)
             try:
                 cls = classify(code, msg)
-            except ValueError:
-                cls = UNKNOWN
+            except ValueError as ve:
+                # P6: an unlisted SQLSTATE is a violation, never an
+                # adoptable unknown outcome.
+                self.oracle.fail(f"P6 ddl-alter route={route}: {ve}")
+                self.mark("ddl-alter", route, "ack-timeout", False)
+                return "error"
             if cls == UNKNOWN:
                 # ack-mode timeout (XX000): logged+applied locally is
                 # possible. Probe the schema instead of guessing.
@@ -917,6 +1019,7 @@ class Runner:
                     self.mark("ddl-alter", route, "ack-timeout", True)
                     return "unknown"
             self.oracle.fail(f"alter {route}: {e}")
+            self.mark("ddl-alter", route, "ack-timeout", False)
             return "error"
 
     def op_sequence(self, route):
@@ -925,11 +1028,12 @@ class Runner:
         try:
             with self.connect(port) as conn:
                 conn.execute(f"CREATE SEQUENCE seq{case}")
-                v = conn.execute(f"SELECT nextval('seq{case}')").fetchone()[0]
-            seen = self.seq_values.setdefault(f"seq{case}", set())
-            if v in seen:
-                self.oracle.fail(f"sequence seq{case} duplicate acked value {v}")
-            seen.add(v)
+                seen = self.seq_values.setdefault(f"seq{case}", set())
+                for _ in range(5):
+                    v = conn.execute(f"SELECT nextval('seq{case}')").fetchone()[0]
+                    if v in seen:
+                        self.oracle.fail(f"sequence seq{case} duplicate acked value {v}")
+                    seen.add(v)
             self.mark("sequence-nextval", route, "none", True)
             return "acked"
         except Exception as e:
@@ -1042,8 +1146,10 @@ class Runner:
             for r in rows:
                 if obs.get(r, 0) == 1:
                     self.oracle.alive[r] = 0
-            self.oracle.check_no_effect(obs, [r for r in rows if obs.get(r, 0) != 1]
-                                        if False else [], "kill-acked")
+            dups = [r for r in rows if obs.get(r, 0) > 1]
+            if dups:
+                self.oracle.fail(f"P2 kill-{route}: acked insert duplicated "
+                                 f"{len(dups)} row(s), e.g. {dups[:3]}")
             # partial acked insert impossible in one thread unless completed
             present = sum(1 for r in rows if obs.get(r, 0) > 0)
             if present != n:
@@ -1156,8 +1262,11 @@ class Runner:
             # may have waited for replicas and then acked: exactly once
             for r in rows:
                 self.oracle.alive[r] = 0
-            if not self.oracle.check_no_effect(obs, [r for r in rows if obs.get(r, 0) != 1], "follower-stop"):
-                pass
+            missing = [r for r in rows if obs.get(r, 0) == 0]
+            dups = [r for r in rows if obs.get(r, 0) > 1]
+            if missing or dups:
+                self.oracle.fail(f"P2 follower-stop acked: missing={len(missing)} "
+                                 f"duplicated={len(dups)} (want each row exactly once)")
             fired = True  # followers were stopped during the statement
         else:
             code = result.get("code", "")
@@ -1242,6 +1351,7 @@ class Runner:
         ops_plain = [self.op_insert, self.op_copy]
         while time.monotonic() < minutes_end:
             route = self.rng.choice(routes)
+            self._cur_route = route
             action = self.rng.random()
             try:
                 if action < 0.30:

@@ -33,18 +33,20 @@ pub use catalog::{SymSnapshot, TableHandle};
 
 #[cfg(any(test, feature = "fault-inject"))]
 pub use exec::{
-    arm_delete_pause_after_journal_for, arm_delete_pause_for, arm_insert_many_pause,
-    arm_on_conflict_pause_after, arm_per_row_pause_after, arm_query_pause_for_token,
+    arm_delete_pause_after_journal_for, arm_delete_pause_for, arm_delete_using_pause_after,
+    arm_insert_many_pause, arm_on_conflict_pause_after, arm_query_pause_for_token,
     arm_query_pause_next, arm_query_pause_next_for_engine, arm_query_pause_next_wait_for_seq,
-    arm_update_pause_after_journal_for, arm_update_pause_for, bars_fastpath_hits,
-    batch_fault_checkpoint_disarm, delete_fault_checkpoint_disarm,
-    delete_pause_after_journal_reached, delete_pause_reached, insert_many_pause_reached,
-    on_conflict_pause_reached, per_row_pause_reached, query_pause_reached, release_delete_pause,
-    release_delete_pause_after_journal, release_insert_many_pause, release_on_conflict_pause,
-    release_per_row_pause, release_query_pause, release_update_pause,
+    arm_truncate_pause_after, arm_update_from_pause_after, arm_update_pause_after_journal_for,
+    arm_update_pause_for, bars_fastpath_hits, batch_fault_checkpoint_disarm,
+    delete_fault_checkpoint_disarm, delete_pause_after_journal_reached, delete_pause_reached,
+    delete_using_pause_reached, insert_many_pause_reached, on_conflict_pause_reached,
+    query_pause_reached, release_delete_pause, release_delete_pause_after_journal,
+    release_delete_using_pause, release_insert_many_pause, release_on_conflict_pause,
+    release_query_pause, release_truncate_pause, release_update_from_pause, release_update_pause,
     release_update_pause_after_journal, reset_bars_fastpath_hits, set_bars_fastpath_enabled,
-    set_batch_fault, set_delete_fault, set_update_fault, update_fault_checkpoint_disarm,
-    update_pause_after_journal_reached, update_pause_reached,
+    set_batch_fault, set_delete_fault, set_update_fault, truncate_pause_reached,
+    update_fault_checkpoint_disarm, update_from_pause_reached, update_pause_after_journal_reached,
+    update_pause_reached,
 };
 
 pub use exec::{

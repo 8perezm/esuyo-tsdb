@@ -426,32 +426,33 @@ pub(crate) fn batch_fault_checkpoint(point: u32) -> Result<()> {
 /// cancel the statement with a known applied count. Bounded so a
 /// stranded test cannot spin a thread forever.
 #[cfg(any(test, feature = "fault-inject"))]
-static PER_ROW_PAUSE_AT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(u64::MAX);
+static UPDATE_FROM_PAUSE_AT: std::sync::atomic::AtomicU64 =
+    std::sync::atomic::AtomicU64::new(u64::MAX);
 #[cfg(any(test, feature = "fault-inject"))]
-static PER_ROW_PAUSE_REACHED: std::sync::atomic::AtomicBool =
+static UPDATE_FROM_PAUSE_REACHED: std::sync::atomic::AtomicBool =
     std::sync::atomic::AtomicBool::new(false);
 #[cfg(any(test, feature = "fault-inject"))]
-static PER_ROW_PAUSE_RELEASE: std::sync::atomic::AtomicBool =
+static UPDATE_FROM_PAUSE_RELEASE: std::sync::atomic::AtomicBool =
     std::sync::atomic::AtomicBool::new(false);
 
 #[cfg(any(test, feature = "fault-inject"))]
 #[allow(dead_code)]
-pub fn arm_per_row_pause_after(applied: u64) {
-    PER_ROW_PAUSE_REACHED.store(false, std::sync::atomic::Ordering::SeqCst);
-    PER_ROW_PAUSE_RELEASE.store(false, std::sync::atomic::Ordering::SeqCst);
-    PER_ROW_PAUSE_AT.store(applied, std::sync::atomic::Ordering::SeqCst);
+pub fn arm_update_from_pause_after(applied: u64) {
+    UPDATE_FROM_PAUSE_REACHED.store(false, std::sync::atomic::Ordering::SeqCst);
+    UPDATE_FROM_PAUSE_RELEASE.store(false, std::sync::atomic::Ordering::SeqCst);
+    UPDATE_FROM_PAUSE_AT.store(applied, std::sync::atomic::Ordering::SeqCst);
 }
 
 #[cfg(any(test, feature = "fault-inject"))]
 #[allow(dead_code)]
-pub fn per_row_pause_reached() -> bool {
-    PER_ROW_PAUSE_REACHED.load(std::sync::atomic::Ordering::SeqCst)
+pub fn update_from_pause_reached() -> bool {
+    UPDATE_FROM_PAUSE_REACHED.load(std::sync::atomic::Ordering::SeqCst)
 }
 
 #[cfg(any(test, feature = "fault-inject"))]
 #[allow(dead_code)]
-pub fn release_per_row_pause() {
-    PER_ROW_PAUSE_RELEASE.store(true, std::sync::atomic::Ordering::SeqCst);
+pub fn release_update_from_pause() {
+    UPDATE_FROM_PAUSE_RELEASE.store(true, std::sync::atomic::Ordering::SeqCst);
 }
 
 #[cfg(any(test, feature = "fault-inject"))]
@@ -475,17 +476,17 @@ fn pause_park(
 }
 
 #[cfg(any(test, feature = "fault-inject"))]
-pub(crate) fn per_row_pause_checkpoint(applied: u64) {
+pub(crate) fn update_from_pause_checkpoint(applied: u64) {
     pause_park(
-        &PER_ROW_PAUSE_AT,
-        &PER_ROW_PAUSE_REACHED,
-        &PER_ROW_PAUSE_RELEASE,
+        &UPDATE_FROM_PAUSE_AT,
+        &UPDATE_FROM_PAUSE_REACHED,
+        &UPDATE_FROM_PAUSE_RELEASE,
         applied,
     );
 }
 
 #[cfg(not(any(test, feature = "fault-inject")))]
-pub(crate) fn per_row_pause_checkpoint(_applied: u64) {}
+pub(crate) fn update_from_pause_checkpoint(_applied: u64) {}
 
 /// Separate pause state for the ON CONFLICT standalone loop:
 /// sharing `PER_ROW_PAUSE_*` let a parallel ON CONFLICT test in
@@ -533,6 +534,94 @@ pub(crate) fn on_conflict_pause_checkpoint(applied: u64) {
 
 #[cfg(not(any(test, feature = "fault-inject")))]
 pub(crate) fn on_conflict_pause_checkpoint(_applied: u64) {}
+
+/// DELETE…USING pause state (own family, #689 round 3 F5).
+#[cfg(any(test, feature = "fault-inject"))]
+static DELETE_USING_PAUSE_AT: std::sync::atomic::AtomicU64 =
+    std::sync::atomic::AtomicU64::new(u64::MAX);
+#[cfg(any(test, feature = "fault-inject"))]
+static DELETE_USING_PAUSE_REACHED: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+#[cfg(any(test, feature = "fault-inject"))]
+static DELETE_USING_PAUSE_RELEASE: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+
+#[cfg(any(test, feature = "fault-inject"))]
+#[allow(dead_code)]
+pub fn arm_delete_using_pause_after(applied: u64) {
+    DELETE_USING_PAUSE_REACHED.store(false, std::sync::atomic::Ordering::SeqCst);
+    DELETE_USING_PAUSE_RELEASE.store(false, std::sync::atomic::Ordering::SeqCst);
+    DELETE_USING_PAUSE_AT.store(applied, std::sync::atomic::Ordering::SeqCst);
+}
+
+#[cfg(any(test, feature = "fault-inject"))]
+#[allow(dead_code)]
+pub fn delete_using_pause_reached() -> bool {
+    DELETE_USING_PAUSE_REACHED.load(std::sync::atomic::Ordering::SeqCst)
+}
+
+#[cfg(any(test, feature = "fault-inject"))]
+#[allow(dead_code)]
+pub fn release_delete_using_pause() {
+    DELETE_USING_PAUSE_RELEASE.store(true, std::sync::atomic::Ordering::SeqCst);
+}
+
+#[cfg(any(test, feature = "fault-inject"))]
+pub(crate) fn delete_using_pause_checkpoint(applied: u64) {
+    pause_park(
+        &DELETE_USING_PAUSE_AT,
+        &DELETE_USING_PAUSE_REACHED,
+        &DELETE_USING_PAUSE_RELEASE,
+        applied,
+    );
+}
+
+#[cfg(not(any(test, feature = "fault-inject")))]
+pub(crate) fn delete_using_pause_checkpoint(_applied: u64) {}
+
+/// Multi-table TRUNCATE pause state (own family, #689 round 3 F5).
+#[cfg(any(test, feature = "fault-inject"))]
+static TRUNCATE_PAUSE_AT: std::sync::atomic::AtomicU64 =
+    std::sync::atomic::AtomicU64::new(u64::MAX);
+#[cfg(any(test, feature = "fault-inject"))]
+static TRUNCATE_PAUSE_REACHED: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+#[cfg(any(test, feature = "fault-inject"))]
+static TRUNCATE_PAUSE_RELEASE: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+
+#[cfg(any(test, feature = "fault-inject"))]
+#[allow(dead_code)]
+pub fn arm_truncate_pause_after(applied: u64) {
+    TRUNCATE_PAUSE_REACHED.store(false, std::sync::atomic::Ordering::SeqCst);
+    TRUNCATE_PAUSE_RELEASE.store(false, std::sync::atomic::Ordering::SeqCst);
+    TRUNCATE_PAUSE_AT.store(applied, std::sync::atomic::Ordering::SeqCst);
+}
+
+#[cfg(any(test, feature = "fault-inject"))]
+#[allow(dead_code)]
+pub fn truncate_pause_reached() -> bool {
+    TRUNCATE_PAUSE_REACHED.load(std::sync::atomic::Ordering::SeqCst)
+}
+
+#[cfg(any(test, feature = "fault-inject"))]
+#[allow(dead_code)]
+pub fn release_truncate_pause() {
+    TRUNCATE_PAUSE_RELEASE.store(true, std::sync::atomic::Ordering::SeqCst);
+}
+
+#[cfg(any(test, feature = "fault-inject"))]
+pub(crate) fn truncate_pause_checkpoint(applied: u64) {
+    pause_park(
+        &TRUNCATE_PAUSE_AT,
+        &TRUNCATE_PAUSE_REACHED,
+        &TRUNCATE_PAUSE_RELEASE,
+        applied,
+    );
+}
+
+#[cfg(not(any(test, feature = "fault-inject")))]
+pub(crate) fn truncate_pause_checkpoint(_applied: u64) {}
 
 /// Per-row-commit statements (`UPDATE … FROM`, `DELETE … USING`,
 /// #688 F5): rows applied by earlier iterations stay committed when

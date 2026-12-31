@@ -608,7 +608,10 @@ fn update_from_multiple_match_leaves_prior_rows_applied_382() {
 /// the other FROM/USING tests in this binary (all ≤4 rows).
 #[test]
 fn from_clause_cancel_after_applied_rows_is_outcome_unknown_688() {
-    use esuyo_tsdb::{arm_per_row_pause_after, per_row_pause_reached, release_per_row_pause};
+    use esuyo_tsdb::{
+        arm_delete_using_pause_after, arm_update_from_pause_after, delete_using_pause_reached,
+        release_delete_using_pause, release_update_from_pause, update_from_pause_reached,
+    };
     fn seed(engine: &Engine, n: i64) {
         ok(engine, "CREATE TABLE t (id LONG PRIMARY KEY, v LONG)");
         ok(engine, "CREATE TABLE s (id LONG, nv LONG)");
@@ -625,17 +628,24 @@ fn from_clause_cancel_after_applied_rows_is_outcome_unknown_688() {
         ok(engine, &format!("INSERT INTO t VALUES {tv}"));
         ok(engine, &format!("INSERT INTO s VALUES {sv}"));
     }
-    fn paused_cancel(engine: Arc<Engine>, sql: &str, at: u64) -> Error {
+    fn paused_cancel(
+        engine: Arc<Engine>,
+        sql: &str,
+        at: u64,
+        arm: fn(u64),
+        reached: fn() -> bool,
+        release: fn(),
+    ) -> Error {
         let token = Arc::new(CancelToken::new());
         let thread_token = Arc::clone(&token);
         let sql_owned = sql.to_string();
-        arm_per_row_pause_after(at);
+        arm(at);
         let handle =
             std::thread::spawn(move || engine.execute_with_cancel(&sql_owned, thread_token));
         let deadline = std::time::Instant::now() + Duration::from_secs(15);
-        while !per_row_pause_reached() {
+        while !reached() {
             if std::time::Instant::now() >= deadline {
-                release_per_row_pause();
+                release();
                 let _ = handle.join();
                 panic!("per-row pause at {at} never reached for: {sql}");
             }
@@ -643,7 +653,7 @@ fn from_clause_cancel_after_applied_rows_is_outcome_unknown_688() {
         }
         token.cancel();
         std::thread::sleep(Duration::from_millis(20));
-        release_per_row_pause();
+        release();
         match handle.join().expect("statement thread panicked") {
             Err(e) => e,
             Ok(r) => panic!("paused-cancelled statement must fail, got {r:?}"),
@@ -658,6 +668,9 @@ fn from_clause_cancel_after_applied_rows_is_outcome_unknown_688() {
         Arc::clone(&engine),
         "UPDATE t SET v = s.nv FROM s WHERE s.id = t.id",
         5,
+        arm_update_from_pause_after,
+        update_from_pause_reached,
+        release_update_from_pause,
     );
     assert!(
         matches!(err, Error::OutcomeUnknown(_)),
@@ -678,6 +691,9 @@ fn from_clause_cancel_after_applied_rows_is_outcome_unknown_688() {
         Arc::clone(&engine),
         "DELETE FROM t USING s WHERE s.id = t.id",
         5,
+        arm_delete_using_pause_after,
+        delete_using_pause_reached,
+        release_delete_using_pause,
     );
     assert!(
         matches!(err, Error::OutcomeUnknown(_)),

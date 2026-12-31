@@ -1190,7 +1190,7 @@ pub(super) fn execute_truncate(
         }
     };
     for (done, name) in tables.iter().enumerate() {
-        per_row_pause_checkpoint(done as u64);
+        truncate_pause_checkpoint(done as u64);
         let handle = match engine.lookup_table(name) {
             Ok(h) => h,
             Err(Error::TableNotFound(_)) if if_exists => continue,
