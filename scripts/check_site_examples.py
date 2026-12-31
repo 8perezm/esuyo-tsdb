@@ -2,7 +2,7 @@
 """Run the SQL examples of the documentation site against a live
 esuyo-server and check the results the pages show.
 
-Pages are ``docs/src/content/docs/docs/**/*.mdx``. Every ```sql fenced
+Pages are ``services/website/src/content/docs/docs/**/*.mdx``. Every ```sql fenced
 block (fence attributes such as title="..." are allowed, and the block may
 be indented inside components like <Tabs>) is executed statement by
 statement over psycopg 3 (autocommit). Blocks of one page run in order in
@@ -49,7 +49,7 @@ from pathlib import Path
 
 import check_doc_examples as cde
 
-PAGES_SUBDIR = Path("docs") / "src" / "content" / "docs" / "docs"
+PAGES_SUBDIR = Path("services") / "website" / "src" / "content" / "docs" / "docs"
 
 FENCE_RE = re.compile(r"^([ \t]*)(`{3,}|~{3,})(.*)$")
 RESULT_TITLE_RE = re.compile(r"""(?:^|\s)title\s*=\s*(?:"Result"|'Result'|\{\s*["']Result["']\s*\})""")

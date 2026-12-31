@@ -68,7 +68,7 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--server-help", required=True)
     ap.add_argument("--gateway-help", required=True)
     ap.add_argument("--root", default=str(Path(__file__).resolve().parent.parent.parent),
-                    help="repo root containing README.md, docs/, src/")
+                    help="repo root containing README.md, services/website/, src/")
     args = ap.parse_args(argv)
     root = Path(args.root)
 
@@ -103,9 +103,9 @@ def main(argv: list[str] | None = None) -> int:
                 pass
     src_blob = "\n".join(src_text_parts)
 
-    pages = sorted((root / "docs" / "src" / "content").rglob("*.mdx"))
+    pages = sorted((root / "services" / "website" / "src" / "content").rglob("*.mdx"))
     if not pages:
-        print("error: no documentation pages found under docs/src/content", file=sys.stderr)
+        print("error: no documentation pages found under services/website/src/content", file=sys.stderr)
         return 2
     md_files = [root / "README.md"] + pages
     failures: list[str] = []
@@ -150,7 +150,7 @@ def main(argv: list[str] | None = None) -> int:
             sqlstates.setdefault(code, []).append(path.name)
 
     # The example programs read variables of their own (ESUYO_HOST).
-    examples = root / "docs" / "examples"
+    examples = root / "services" / "website" / "examples"
     example_blob = "\n".join(p.read_text(encoding="utf-8", errors="ignore") for p in examples.rglob("*")
                              if p.is_file() and "node_modules" not in p.parts) if examples.is_dir() else ""
     env_failures = [v for v in sorted(env_vars) if v not in help_blob and v not in src_blob and v not in example_blob]

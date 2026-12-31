@@ -21,7 +21,7 @@ tests are server-free. One line per entry in this directory:
 - `check_pipeline.py` — psycopg3 pipeline-mode, transaction and aborted-state recovery check. Run: `python3 scripts/check_pipeline.py [port]`.
 - `check_psql.sh` — psql end-to-end check: runs the psql fixture files under `tests/fixtures/psql16/` against a running server. Run: `bash scripts/check_psql.sh` (see header for env).
 - `check_psycopg.py` — Real-client psycopg3 check (DDL, typed parameters, RETURNING, savepoints) against a running server. Run: `ESUYO_PASSWORD=... python3 scripts/check_psycopg.py [dsn]`.
-- `check_site_examples.py` — Runs every SQL example of the documentation site (`docs/src/content/docs/docs/**/*.mdx`) against a live server and checks the shown Result blocks. Run: `python3 scripts/check_site_examples.py --host 127.0.0.1 --port <port>` (`--list` needs no server).
+- `check_site_examples.py` — Runs every SQL example of the documentation site (`services/website/src/content/docs/docs/**/*.mdx`) against a live server and checks the shown Result blocks. Run: `python3 scripts/check_site_examples.py --host 127.0.0.1 --port <port>` (`--list` needs no server).
 - `check_site_examples_test.py` — Unit tests for `check_site_examples.py` (no server). Run: `python3 scripts/check_site_examples_test.py`.
 - `combo_chaos.py` — Combined chaos + soak driver exercising the cluster, failover and soak surfaces in one run. Run: `python3 scripts/combo_chaos.py ...` (see header).
 - `crash_features.py` — Deterministic crash-consistency models (pure functions) used by `crash_torture.py`; unit-tested by `test_crash_features.py`. Imported, not run directly.
@@ -37,7 +37,7 @@ tests are server-free. One line per entry in this directory:
 - `fuzz_wire.py` — Re-runnable hostile-input fuzz driver for the PostgreSQL-wire port (loopback only). Run: `ESUYO_BIN=<server> python3 scripts/fuzz_wire.py ...` (see header).
 - `gateway_bench.py` — Gateway benchmarks with real processes (direct-to-leader vs through-gateway throughput). Run: `python3 scripts/gateway_bench.py ...` (see header).
 - `gateway_failover_load.py` — Sustained psycopg load through the gateway during cluster failover. Run: `python3 scripts/gateway_failover_load.py --mode raft --duration 60 --clients 4`.
-- `gen_showcase.py` — Produces the real query results drawn on the product page (`docs/src/data/showcase.json`) from a running server. Run: see its header.
+- `gen_showcase.py` — Produces the real query results drawn on the product page (`services/website/src/data/showcase.json`) from a running server. Run: see its header.
 - `gen_tz_vectors.py` — Generates expected IANA transition vectors from `zoneinfo` (output consumed by the tz tests). Run: `python3 scripts/gen_tz_vectors.py > tests/tz_transitions.txt`.
 - `gen_tzdata.py` — Generates `src/sql/tzdata.bin` (IANA transition tables) from the system zoneinfo database. Run: `python3 scripts/gen_tzdata.py`.
 - `generate_pg_catalog.py` — Generates `src/sql/pg_catalog_schema.rs` from the catalog headers under `tests/fixtures/pg16_src/catalog/`. Run: `python3 scripts/generate_pg_catalog.py`.
