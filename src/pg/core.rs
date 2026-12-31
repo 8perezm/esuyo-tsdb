@@ -1074,6 +1074,77 @@ fn writer_lane_handle() -> Option<tokio::runtime::Handle> {
 /// Spawn `f` on the writer lane when `write` and the lane is
 /// enabled and built; otherwise on the shared runtime's blocking
 /// pool (the historical path).
+/// Test-only (#689): arm one panic for the next engine task spawned
+/// through [`spawn_engine_blocking`], fired *before* the task body
+/// runs, so nothing it would have done happens. Exists because the
+/// thread-local `set_statement_panic_once` hook cannot reach the
+/// pooled writer/blocking threads a pgwire statement runs on.
+/// Compiled only with `fault-inject`; no release-build cost.
+#[cfg(feature = "fault-inject")]
+static ENGINE_TASK_PANIC_BEFORE_ONCE: AtomicBool = AtomicBool::new(false);
+
+/// Test-only (#689): arm one panic for the next engine task spawned
+/// through [`spawn_engine_blocking`], fired *after* the task body
+/// returns successfully — the write may already have committed when
+/// the client is told the task failed (the unknown-outcome shape).
+#[cfg(feature = "fault-inject")]
+static ENGINE_TASK_PANIC_AFTER_ONCE: AtomicBool = AtomicBool::new(false);
+
+/// Arm a one-shot panic before the next engine task body runs (#689).
+#[cfg(feature = "fault-inject")]
+pub fn set_engine_task_panic_before_once() {
+    ENGINE_TASK_PANIC_BEFORE_ONCE.store(true, Ordering::SeqCst);
+}
+
+/// Arm a one-shot panic after the next engine task body returns (#689).
+#[cfg(feature = "fault-inject")]
+pub fn set_engine_task_panic_after_once() {
+    ENGINE_TASK_PANIC_AFTER_ONCE.store(true, Ordering::SeqCst);
+}
+
+#[cfg(feature = "fault-inject")]
+fn panic_before_if_armed() {
+    if ENGINE_TASK_PANIC_BEFORE_ONCE.swap(false, Ordering::SeqCst) {
+        panic!("injected engine task panic before body (#689)");
+    }
+}
+
+#[cfg(not(feature = "fault-inject"))]
+fn panic_before_if_armed() {}
+
+#[cfg(feature = "fault-inject")]
+fn panic_after_if_armed() {
+    if ENGINE_TASK_PANIC_AFTER_ONCE.swap(false, Ordering::SeqCst) {
+        panic!("injected engine task panic after body (#689)");
+    }
+}
+
+#[cfg(not(feature = "fault-inject"))]
+fn panic_after_if_armed() {}
+
+/// Test-only (#689 round 2): arm a panic fired after the implicit
+/// COMMIT publish body returns, inside `implicit_tx_commit` only —
+/// the generic task-panic hook cannot be aimed at that one spawn
+/// from black-box tests because segment pieces spawn first.
+#[cfg(feature = "fault-inject")]
+static IMPLICIT_COMMIT_PANIC_AFTER_ONCE: AtomicBool = AtomicBool::new(false);
+
+/// Arm a one-shot panic after the next implicit COMMIT publish (#689).
+#[cfg(feature = "fault-inject")]
+pub fn arm_implicit_commit_panic_after_once() {
+    IMPLICIT_COMMIT_PANIC_AFTER_ONCE.store(true, Ordering::SeqCst);
+}
+
+#[cfg(feature = "fault-inject")]
+fn implicit_commit_panic_after_if_armed() {
+    if IMPLICIT_COMMIT_PANIC_AFTER_ONCE.swap(false, Ordering::SeqCst) {
+        panic!("injected implicit COMMIT panic after publish (#689)");
+    }
+}
+
+#[cfg(not(feature = "fault-inject"))]
+fn implicit_commit_panic_after_if_armed() {}
+
 pub(super) fn spawn_engine_blocking<F, T>(write: bool, f: F) -> tokio::task::JoinHandle<T>
 where
     F: FnOnce() -> T + Send + 'static,
@@ -1085,17 +1156,23 @@ where
     // thread-local and misattribute its publish (#499 round 3).
     // `run_engine_blocking_typed_lane` sets the session pid inside
     // its closure, after this reset.
+    let wrapped = move || {
+        panic_before_if_armed();
+        let out = f();
+        panic_after_if_armed();
+        out
+    };
     if write && crate::delete_sched::writer_lane_enabled() {
         if let Some(handle) = writer_lane_handle() {
             return handle.spawn_blocking(move || {
                 crate::sql::sessions::set_current_pid(0);
-                f()
+                wrapped()
             });
         }
     }
     tokio::task::spawn_blocking(move || {
         crate::sql::sessions::set_current_pid(0);
-        f()
+        wrapped()
     })
 }
 
@@ -1717,7 +1794,9 @@ where
     let tok = arming.token.clone();
     let engine = inner.engine.clone();
     let outcome = spawn_engine_blocking(true, move || {
-        engine.explicit_tx_commit(sid, Some(tok.as_ref()))
+        let r = engine.explicit_tx_commit(sid, Some(tok.as_ref()));
+        implicit_commit_panic_after_if_armed();
+        r
     })
     .await;
     arming.abort();

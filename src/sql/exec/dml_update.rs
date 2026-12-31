@@ -3008,6 +3008,7 @@ pub(super) fn execute_update_from(
         let (affected, rows) =
             rows_affected_and_rows(result).map_err(|e| per_row_applied_failure(total, e))?;
         total += affected;
+        update_from_pause_checkpoint(total);
         returning_rows.extend(rows);
     }
     if returning.is_empty() {

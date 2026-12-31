@@ -3091,6 +3091,7 @@ pub(super) fn execute_delete_using(
         let (affected, rows) =
             rows_affected_and_rows(result).map_err(|e| per_row_applied_failure(total, e))?;
         total += affected;
+        delete_using_pause_checkpoint(total);
         returning_rows.extend(rows);
     }
     // Rebuild once for the whole statement while the delete guard is
