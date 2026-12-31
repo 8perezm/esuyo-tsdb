@@ -1,5 +1,58 @@
 use super::*;
 
+/// Deterministic pause inside the coalesced INSERT-many build
+/// (fault-inject/test only, #688 F3): armed at an execute index,
+/// the build thread parks at that 32-set boundary until released,
+/// letting a test cancel the statement mid-batch with a committed
+/// prefix already built. Bounded so a stranded test cannot spin a
+/// thread forever.
+#[cfg(any(test, feature = "fault-inject"))]
+static INSERT_MANY_PAUSE_AT: std::sync::atomic::AtomicU64 =
+    std::sync::atomic::AtomicU64::new(u64::MAX);
+#[cfg(any(test, feature = "fault-inject"))]
+static INSERT_MANY_PAUSE_REACHED: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+#[cfg(any(test, feature = "fault-inject"))]
+static INSERT_MANY_PAUSE_RELEASE: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+
+#[cfg(any(test, feature = "fault-inject"))]
+#[allow(dead_code)]
+pub fn arm_insert_many_pause(at: usize) {
+    INSERT_MANY_PAUSE_REACHED.store(false, std::sync::atomic::Ordering::SeqCst);
+    INSERT_MANY_PAUSE_RELEASE.store(false, std::sync::atomic::Ordering::SeqCst);
+    INSERT_MANY_PAUSE_AT.store(at as u64, std::sync::atomic::Ordering::SeqCst);
+}
+
+#[cfg(any(test, feature = "fault-inject"))]
+#[allow(dead_code)]
+pub fn insert_many_pause_reached() -> bool {
+    INSERT_MANY_PAUSE_REACHED.load(std::sync::atomic::Ordering::SeqCst)
+}
+
+#[cfg(any(test, feature = "fault-inject"))]
+#[allow(dead_code)]
+pub fn release_insert_many_pause() {
+    INSERT_MANY_PAUSE_RELEASE.store(true, std::sync::atomic::Ordering::SeqCst);
+}
+
+#[cfg(any(test, feature = "fault-inject"))]
+fn insert_many_pause_checkpoint(s: usize) {
+    if INSERT_MANY_PAUSE_AT.load(std::sync::atomic::Ordering::SeqCst) == s as u64 {
+        INSERT_MANY_PAUSE_AT.store(u64::MAX, std::sync::atomic::Ordering::SeqCst);
+        INSERT_MANY_PAUSE_REACHED.store(true, std::sync::atomic::Ordering::SeqCst);
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(60);
+        while !INSERT_MANY_PAUSE_RELEASE.load(std::sync::atomic::Ordering::SeqCst)
+            && std::time::Instant::now() < deadline
+        {
+            std::thread::yield_now();
+        }
+    }
+}
+
+#[cfg(not(any(test, feature = "fault-inject")))]
+fn insert_many_pause_checkpoint(_s: usize) {}
+
 /// Append partitioned typed columns through the one shared path:
 /// sealed-partition refusal, then (in replication order) Raft
 /// pipelined propose, manual WAL batch log+apply+ack, or a direct
@@ -1776,7 +1829,15 @@ fn execute_insert_on_conflict(
         if capture {
             super::super::keyed::capture_discard();
         }
-        return Err(e);
+        // #688 F5 (same shape): standalone per-action updates commit
+        // one by one above; once any landed, a retry-safe failure
+        // must report 40003. Captured/staged updates applied
+        // nothing yet, so their errors keep their code.
+        return Err(if capture || stage_in_tx {
+            e
+        } else {
+            per_row_applied_failure(updated_count, e)
+        });
     }
     // Append the accepted (non-conflicting) proposed rows through
     // the ordinary seam, capturing their RETURNING projection.
@@ -1926,7 +1987,13 @@ fn execute_insert_on_conflict(
             if capture {
                 super::super::keyed::capture_discard();
             }
-            return Err(e);
+            // #688 F5: standalone conflict updates already landed
+            // above; a retry-safe append failure reports 40003.
+            return Err(if capture || stage_in_tx {
+                e
+            } else {
+                per_row_applied_failure(updated_count, e)
+            });
         }
     }
     // Atomic commit point for replicated upserts with updates: one
@@ -2246,6 +2313,37 @@ pub(crate) struct InsertManyFailure {
     pub per_execute_rows: Vec<u64>,
 }
 
+/// One coalesced-batch failure (#688 F3/F4): `committed` executes
+/// have landed as their own autocommit statements, so a retry-safe
+/// error must not invite resending the batch — it becomes
+/// `OutcomeUnknown` (40003) naming the committed count. Hard
+/// errors (constraints, type errors) keep their code: the wire
+/// already reported each committed execute's CommandComplete.
+fn many_failure(error: Error, committed: usize, per_execute_rows: Vec<u64>) -> InsertManyFailure {
+    let error = if committed > 0
+        && matches!(
+            error,
+            Error::SchemaChanged(_)
+                | Error::Cancelled(_)
+                | Error::NotLeader(_)
+                | Error::ReadOnlyReplica(_)
+                | Error::LockNotAvailable(_)
+                | Error::DeadlockDetected(_)
+        ) {
+        Error::OutcomeUnknown(format!(
+            "{committed} execute(s) committed before the failure ({error}); \
+             check the table before retrying"
+        ))
+    } else {
+        error
+    };
+    InsertManyFailure {
+        error,
+        committed_executes: committed,
+        per_execute_rows,
+    }
+}
+
 /// Execute many parameter sets of one INSERT coalesced into (at most)
 /// one append per prefix. On failure of execute `s`, executes `< s`
 /// are appended first (per-execute autocommit semantics) and the
@@ -2349,29 +2447,29 @@ pub(crate) fn try_execute_insert_many(
             // sets built so far live only in the in-memory
             // accumulator. On cancel the already-built prefix is
             // appended exactly as on a build error below (each
-            // pipelined execute is its own autocommit statement),
-            // then the cancel is reported for execute `s`; if the
-            // prefix append itself fails, nothing is reported
-            // committed. The coalesced single append at the end is
-            // the point of no return for the whole batch.
+            // pipelined execute is its own autocommit statement, so
+            // every prefix append is itself a commit point), then
+            // the failure is reported for execute `s` with the
+            // committed count (#688 F3/F4).
             if s & 31 == 0 {
+                insert_many_pause_checkpoint(s);
                 if let Err(e) = check_token(cancel) {
                     if !accumulator.is_empty() {
                         if let Err(aerr) =
                             append_partitioned(engine, &handle, accumulator.take_partitions(), None)
                         {
-                            return Err(InsertManyFailure {
-                                error: aerr,
-                                committed_executes: 0,
-                                per_execute_rows: Vec::new(),
+                            // #688 F4: an outcome-unknown append may
+                            // have landed the whole built prefix —
+                            // never report it as 0 committed, or the
+                            // caller may replay the batch.
+                            return Err(if matches!(aerr, Error::OutcomeUnknown(_)) {
+                                many_failure(aerr, s, per_execute_rows)
+                            } else {
+                                many_failure(aerr, 0, Vec::new())
                             });
                         }
                     }
-                    return Err(InsertManyFailure {
-                        error: e,
-                        committed_executes: s,
-                        per_execute_rows,
-                    });
+                    return Err(many_failure(e, s, per_execute_rows));
                 }
             }
             // Build straight into the accumulator (one builder per
@@ -2402,18 +2500,15 @@ pub(crate) fn try_execute_insert_many(
                     if let Err(aerr) =
                         append_partitioned(engine, &handle, accumulator.take_partitions(), None)
                     {
-                        return Err(InsertManyFailure {
-                            error: aerr,
-                            committed_executes: 0,
-                            per_execute_rows: Vec::new(),
+                        // #688 F4: see the cancel path above.
+                        return Err(if matches!(aerr, Error::OutcomeUnknown(_)) {
+                            many_failure(aerr, s, per_execute_rows)
+                        } else {
+                            many_failure(aerr, 0, Vec::new())
                         });
                     }
                 }
-                return Err(InsertManyFailure {
-                    error: e,
-                    committed_executes: s,
-                    per_execute_rows,
-                });
+                return Err(many_failure(e, s, per_execute_rows));
             }
             per_execute_rows.push(rows_per_execute);
         }
@@ -2422,10 +2517,15 @@ pub(crate) fn try_execute_insert_many(
         if let Err(e) =
             append_partitioned(engine, &total_handle, accumulator.take_partitions(), cancel)
         {
-            return Err(InsertManyFailure {
-                error: e,
-                committed_executes: 0,
-                per_execute_rows: Vec::new(),
+            // #688 F4: an outcome-unknown final append may have
+            // landed every execute; report them committed so the
+            // caller sends their CommandCompletes and never replays
+            // the batch. A clean append failure applied nothing.
+            return Err(if matches!(e, Error::OutcomeUnknown(_)) {
+                let all = per_execute_rows.len();
+                many_failure(e, all, per_execute_rows)
+            } else {
+                many_failure(e, 0, Vec::new())
             });
         }
         Ok(InsertManyOutcome { per_execute_rows })

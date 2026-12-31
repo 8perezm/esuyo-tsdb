@@ -1588,7 +1588,13 @@ fn engine_error_sqlstate_mapping() {
     // Pre-existing neighbours stay put.
     assert_eq!(
         code_of(&EngineError::SchemaChanged("stale".to_string())),
-        "40001"
+        "40001",
+        "schema changed applied nothing: safe to retry as 40001 (#688)"
+    );
+    assert_eq!(
+        code_of(&EngineError::OutcomeUnknown("maybe committed".to_string())),
+        "40003",
+        "unknown outcome must not look safe to retry as 40001 (#688)"
     );
     assert_eq!(code_of(&EngineError::LogGap("gap".to_string())), "55000");
     assert_eq!(

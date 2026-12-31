@@ -2475,3 +2475,132 @@ async fn savepoint_epoch_ownership_633_634_635() {
 
     handle.shutdown().await;
 }
+
+/// #688: a DELETE interrupted after its commit journal is durable
+/// is a real unknown outcome — the delete may roll forward on
+/// recovery, so the wire must answer 40003
+/// (statement_completion_unknown), never the auto-retried 40001.
+#[tokio::test(flavor = "multi_thread")]
+async fn outcome_unknown_delete_on_the_wire_is_40003() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let engine = Arc::new(Engine::open(dir.path()).expect("open disk engine"));
+    engine
+        .execute("CREATE TABLE t688 (ts TIMESTAMP, sym SYMBOL, qty LONG)")
+        .expect("create");
+    engine
+        .execute(
+            "INSERT INTO t688 VALUES ('2026-12-11 10:00:00', 'A', 1), \
+             ('2026-12-11 10:01:00', 'B', 2)",
+        )
+        .expect("seed");
+    let (addr, handle) = start_server(engine, AuthMode::Trust, None).await;
+    let mut client = connect_ok(addr, "esuyo", None).await;
+
+    set_delete_fault(DELETE_FAULT_AFTER_JOURNAL);
+    let res = client.simple_query("DELETE FROM t688").await;
+    delete_fault_checkpoint_disarm();
+    let err = res.expect_err("post-marker DELETE fault must fail the statement");
+    assert_eq!(
+        db_code(&err).as_deref(),
+        Some("40003"),
+        "unknown outcome on the wire must be 40003, got {err:?}"
+    );
+
+    // Autocommit failure: the connection stays usable and idle.
+    let rows = simple_text_rows(&mut client, "SELECT count(*) FROM t688").await;
+    assert_eq!(rows.len(), 1, "connection usable after 40003: {rows:?}");
+
+    handle.shutdown().await;
+}
+
+/// #688 F3: a coalesced INSERT pipeline cancelled after a prefix
+/// committed must report each committed execute's CommandComplete
+/// plus 40003 for the failure — never 57014, which would invite
+/// resending the batch and duplicating the prefix. Deterministic:
+/// the fault-inject pause parks the build at execute 512, the
+/// test sends a real CancelRequest, then releases the build.
+#[tokio::test(flavor = "multi_thread")]
+async fn coalesced_insert_cancel_after_prefix_is_40003_with_completes() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let engine = Arc::new(Engine::open(dir.path()).expect("open disk engine"));
+    engine
+        .execute("CREATE TABLE t688f (ts TIMESTAMP, sym SYMBOL, qty LONG)")
+        .expect("create");
+    let (addr, handle) = start_server(engine.clone(), AuthMode::Trust, None).await;
+    let (mut stream, startup) = raw_connect(addr, "esuyo").await;
+    let (backend_pid, backend_secret) = startup
+        .iter()
+        .find(|(kind, _)| *kind == b'K')
+        .map(|(_, p)| {
+            (
+                i32::from_be_bytes(p[0..4].try_into().unwrap()),
+                i32::from_be_bytes(p[4..8].try_into().unwrap()),
+            )
+        })
+        .expect("BackendKeyData in startup messages");
+
+    // Parse the fast INSERT once (unnamed statement).
+    let mut wire = parse_msg("", "INSERT INTO t688f VALUES ($1, $2, $3)", &[0, 0, 0]);
+    wire.extend(sync_msg());
+    stream.write_all(&wire).await.expect("write parse");
+    let msgs = read_until_ready(&mut stream).await;
+    assert!(error_code(&msgs).is_none(), "parse failed: {msgs:?}");
+
+    // Pipeline 1024 Bind/Execute pairs, parked at execute 512.
+    arm_insert_many_pause(512);
+    let mut wire = Vec::new();
+    for i in 0..1024i64 {
+        let ts = format!("2026-12-11 10:{:02}:{:02}", (i / 60) % 60, i % 60);
+        wire.extend(bind_msg(
+            "",
+            "",
+            &[0, 0, 0],
+            &[
+                Some(ts.into_bytes()),
+                Some(b"A".to_vec()),
+                Some(i.to_string().into_bytes()),
+            ],
+            &[],
+        ));
+        wire.extend(execute_msg("", 0));
+    }
+    wire.extend(sync_msg());
+    stream.write_all(&wire).await.expect("write pipeline");
+
+    // Wait until the coalescing build is parked mid-batch.
+    let deadline = Instant::now() + Duration::from_secs(15);
+    while !insert_many_pause_reached() {
+        assert!(Instant::now() < deadline, "insert-many pause never reached");
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    // Real CancelRequest on a second connection, then release.
+    let mut cancel = TcpStream::connect(addr).await.expect("cancel connect");
+    let mut pkt = Vec::new();
+    pkt.extend_from_slice(&16i32.to_be_bytes());
+    pkt.extend_from_slice(&80877102i32.to_be_bytes());
+    pkt.extend_from_slice(&backend_pid.to_be_bytes());
+    pkt.extend_from_slice(&backend_secret.to_be_bytes());
+    cancel.write_all(&pkt).await.expect("write cancel");
+    // Let the cancel watcher set the token before releasing the
+    // build, so the cancel lands exactly at the 512 boundary.
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    release_insert_many_pause();
+
+    let msgs = read_until_ready(&mut stream).await;
+    assert_eq!(
+        count_kind(&msgs, b'C'),
+        512,
+        "512 committed executes must report CommandComplete: {msgs:?}"
+    );
+    assert_eq!(
+        error_code(&msgs).as_deref(),
+        Some("40003"),
+        "prefix-committed cancel must be 40003, never 57014: {msgs:?}"
+    );
+    assert_eq!(ready_status(&msgs), Some(b'I'));
+
+    let rows = engine_value_rows(&engine, "SELECT count(*) FROM t688f");
+    assert_eq!(rows, vec![vec![Value::Long(512)]]);
+
+    handle.shutdown().await;
+}

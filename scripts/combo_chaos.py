@@ -94,7 +94,7 @@ BIN_HEADER = b"PGCOPY\n\xff\r\n\x00" + (0).to_bytes(4, "big") + (0).to_bytes(4, 
 
 # Error classes from the client's point of view.  `unknown` may have
 # committed; `rejected` must not have.  Both are checked at the end.
-UNKNOWN_SQLSTATES = {"25006", "40001", "08000", "08003", "08006", "08007"}
+UNKNOWN_SQLSTATES = {"25006", "40003", "08000", "08003", "08006", "08007"}
 UNKNOWN_TEXT = ["not leader", "no leader", "outcome unknown", "connection", "eof",
                 "server closed", "canceling statement", "cancelled", "canceled",
                 "serialization", "consistency error", "timed out", "timeout"]

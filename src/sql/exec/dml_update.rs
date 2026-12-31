@@ -2895,11 +2895,11 @@ pub(super) fn execute_update_from(
     // shim). Statement-level writer serialization is unchanged —
     // the dispatch WriterUpdate lock (entry.rs) is held for the
     // whole statement either way — and a seal landing in the gap
-    // surfaces as a retryable SchemaChanged from the inner
-    // statement's layout recheck, as it already could in the
-    // commit-guard gap. Atomicity contract (unchanged): per-row
-    // commits — rows applied before an error stay committed; the
-    // statement is NOT all-or-nothing (pinned by
+    // surfaces from the inner statement's layout recheck (40001
+    // before anything applied; 40003 once rows have landed, #688
+    // F5). Atomicity contract (unchanged): per-row commits — rows
+    // applied before an error stay committed; the statement is NOT
+    // all-or-nothing (pinned by
     // `update_from_multiple_match_leaves_prior_rows_applied_382`).
     let mut _commit_guard = Some(handle.commit_guard_cancellable(cancel)?);
     let target_names: Vec<String> = schema.iter().map(|c| c.name.clone()).collect();
@@ -2913,7 +2913,9 @@ pub(super) fn execute_update_from(
     let mut total: u64 = 0;
     let mut returning_rows: Vec<Vec<Value>> = Vec::new();
     for target_row in &target_rows {
-        check_token(cancel)?;
+        // #688 F5: after any applied rows, a retry-safe failure of
+        // this statement reports 40003, never a retry-inviting code.
+        check_token(cancel).map_err(|e| per_row_applied_failure(total, e))?;
         let mut matched: Option<Vec<(usize, Expr)>> = None;
         for source_row in &source_rows {
             let mut combined = target_row.clone();
@@ -2922,17 +2924,21 @@ pub(super) fn execute_update_from(
                 None => true,
                 Some(w) => {
                     let literal = super::super::keyed::substitute_excluded(w, 0, &combined);
-                    eval_bool_literal_expr(&literal, dict, now_ns)?
+                    eval_bool_literal_expr(&literal, dict, now_ns)
+                        .map_err(|e| per_row_applied_failure(total, e))?
                 }
             };
             if !keep {
                 continue;
             }
             if matched.is_some() {
-                return Err(Error::TypeError(
-                    "UPDATE ... FROM: multiple source rows match one target row \
-                     (PostgreSQL would attempt to update the row more than once)"
-                        .into(),
+                return Err(per_row_applied_failure(
+                    total,
+                    Error::TypeError(
+                        "UPDATE ... FROM: multiple source rows match one target row \
+                         (PostgreSQL would attempt to update the row more than once)"
+                            .into(),
+                    ),
                 ));
             }
             matched = Some(
@@ -2975,10 +2981,32 @@ pub(super) fn execute_update_from(
             stats,
             None,
         );
-        _delete_lock = Some(handle.delete_guard(cancel)?);
-        _commit_guard = Some(handle.commit_guard_cancellable(cancel)?);
-        let result = result?;
-        let (affected, rows) = rows_affected_and_rows(result)?;
+        // Guard reacquire failures count the just-applied row (#688
+        // F5): the inner statement may have committed before the
+        // reacquire is refused.
+        let mut guard_err: Option<Error> = None;
+        match handle.delete_guard(cancel) {
+            Ok(g) => _delete_lock = Some(g),
+            Err(e) => guard_err = Some(e),
+        }
+        if guard_err.is_none() {
+            match handle.commit_guard_cancellable(cancel) {
+                Ok(g) => _commit_guard = Some(g),
+                Err(e) => guard_err = Some(e),
+            }
+        }
+        let result = match (guard_err, result) {
+            (Some(ge), Ok(qr)) => {
+                let (aff, _) =
+                    rows_affected_and_rows(qr).map_err(|e| per_row_applied_failure(total, e))?;
+                return Err(per_row_applied_failure(total + aff, ge));
+            }
+            (Some(ge), Err(_)) => return Err(per_row_applied_failure(total, ge)),
+            (None, Err(e)) => return Err(per_row_applied_failure(total, e)),
+            (None, Ok(qr)) => qr,
+        };
+        let (affected, rows) =
+            rows_affected_and_rows(result).map_err(|e| per_row_applied_failure(total, e))?;
         total += affected;
         returning_rows.extend(rows);
     }

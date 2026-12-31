@@ -203,8 +203,9 @@ pub enum Error {
     #[error("read-only: {0}")]
     ReadOnly(String),
 
-    /// Replication could not complete an operation (ack-mode timeout,
-    /// WAL disabled for a leader, snapshot on an in-memory engine, …).
+    /// Replication could not complete an operation (WAL disabled for
+    /// a leader, snapshot on an in-memory engine, …). An ack-mode
+    /// timeout is `OutcomeUnknown`, not this: the write applied.
     #[error("replication error: {0}")]
     Repl(String),
 
@@ -232,11 +233,14 @@ pub enum Error {
     #[error("canceling statement due to {0}")]
     Cancelled(&'static str),
 
-    /// Raft mode: a write was proposed but its outcome is unknown — it
-    /// may or may not have been committed before a leader change or
-    /// timeout. It was definitely NOT acknowledged as committed; the
-    /// client must re-read (linearizable) and decide whether to retry.
-    /// Surfaced over PostgreSQL as SQLSTATE `40001`.
+    /// A write was logged, proposed or committed locally but its
+    /// outcome is unknown — it may or may not have been committed
+    /// before a leader change, timeout or interrupted publish. It
+    /// was definitely NOT acknowledged as committed; the client
+    /// must re-read (linearizable) and check whether the write
+    /// applied before retrying. Surfaced over PostgreSQL as
+    /// SQLSTATE `40003` (statement_completion_unknown), so drivers
+    /// do not retry it automatically the way they retry `40001`.
     #[error("outcome unknown: {0}")]
     OutcomeUnknown(String),
 

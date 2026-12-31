@@ -294,9 +294,13 @@ where
         Ok(v) => v,
         Err(_) => {
             arming.abort();
+            // The task ran the COPY commit: a panic may have landed
+            // rows (#688 F2).
             return Response::Error(Box::new(err_info(
-                "XX000",
-                "internal error during COPY FROM file".to_string(),
+                "40003",
+                "internal error during COPY FROM file; outcome unknown — check \
+                 whether the rows landed before retrying"
+                    .to_string(),
             )));
         }
     };
@@ -1206,8 +1210,10 @@ impl CopyHandler for EsuyoCopyHandler {
                 Ok(())
             }
             Err(_) => Err(PgWireError::UserError(Box::new(err_info(
-                "XX000",
-                "internal error during COPY".to_string(),
+                "40003",
+                "internal error during COPY; outcome unknown — check whether \
+                 the rows landed before retrying"
+                    .to_string(),
             )))),
         }
     }
@@ -1241,10 +1247,14 @@ impl CopyHandler for EsuyoCopyHandler {
         let (mut state, committed) = match joined {
             Ok(v) => v,
             Err(_) => {
+                // `finish` commits the COPY: a panic there leaves the
+                // outcome unknown (#688 F2).
                 return Err(PgWireError::UserError(Box::new(err_info(
-                    "XX000",
-                    "internal error during COPY".to_string(),
-                ))))
+                    "40003",
+                    "internal error during COPY; outcome unknown — check \
+                     whether the rows landed before retrying"
+                        .to_string(),
+                ))));
             }
         };
         if let Some(s) = lock_session(&session).copy_shared.take() {

@@ -714,7 +714,10 @@ impl RaftRuntime {
                 reply: tx,
             })
             .map_err(|_| {
-                Error::OutcomeUnknown("raft bridge loop stopped; outcome unknown".to_string())
+                // The send itself failed: nothing was queued or
+                // proposed, so this is a refusal, not an unknown
+                // outcome (#688; read path answers the same way).
+                Error::NotLeader("raft bridge loop stopped; statement not proposed".to_string())
             })?;
         Ok(rx)
     }
@@ -805,7 +808,9 @@ impl RaftRuntime {
             }
             let now = std::time::Instant::now();
             if now >= deadline {
-                return Err(Error::OutcomeUnknown(format!(
+                // Not proposed yet (#688): a refusal the client may
+                // retry, never an unknown outcome.
+                return Err(Error::NotLeader(format!(
                     "leader state machine lagging (applied_seq={applied} < wal_last_seq={last}); \
                      statement not proposed — retry after re-reading"
                 )));
@@ -855,7 +860,9 @@ impl RaftRuntime {
             }
             let now = std::time::Instant::now();
             if now >= deadline {
-                return Err(Error::OutcomeUnknown(format!(
+                // Not proposed yet (#688): a refusal the client may
+                // retry, never an unknown outcome.
+                return Err(Error::NotLeader(format!(
                     "leader state machine lagging (applied_seq={} < committed_seq={target}); \
                      statement not proposed — retry after re-reading",
                     state.applied_seq()

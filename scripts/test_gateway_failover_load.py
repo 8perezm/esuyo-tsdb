@@ -32,7 +32,7 @@ class FakeExc(Exception):
 
 class ClassifyTests(unittest.TestCase):
     def test_unknown_sqlstates(self):
-        for state in ("25006", "40001", "08000", "08003", "08006", "08007"):
+        for state in ("25006", "40003", "08000", "08003", "08006", "08007"):
             self.assertEqual(gfl.classify(FakeExc("boom", state)), "unknown")
 
     def test_unknown_text(self):

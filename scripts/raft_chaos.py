@@ -110,7 +110,7 @@ class Ingest(threading.Thread):
     partition heal / cold restart), a failed batch is NOT retried
     blindly and does NOT halt the run: its outcome is unknown (the
     batch may have landed on the new leader despite a client-visible
-    40001/08006/57P03-class error), so the leader row count is
+    40003/08006/57P03-class error), so the leader row count is
     reconciled first via leader_count() (cu.reconcile_retry, the same
     discipline chaos_cluster.Ingest got in #156): count == next ->
     batch never landed, safe to retry; count == hi -> batch landed,

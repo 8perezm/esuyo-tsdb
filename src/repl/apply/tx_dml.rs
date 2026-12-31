@@ -2191,12 +2191,10 @@ impl crate::Engine {
         let wal = state
             .wal()
             .ok_or_else(|| Error::Repl("WAL not open on this node".into()))?;
-        if let Some(reason) = state.apply_poison() {
-            return Err(Error::OutcomeUnknown(format!(
-                "statement not attempted: leader apply state poisoned ({reason}); \
-                 restart required"
-            )));
-        }
+        // A poisoned node refuses the statement here, before anything
+        // is logged: `is_write_allowed` is false and `read_only_error`
+        // carries the poison reason (#688: not an unknown outcome —
+        // this statement was certainly not applied).
         if !state.is_write_allowed() {
             return Err(state.read_only_error());
         }
@@ -2340,12 +2338,9 @@ impl crate::Engine {
                 "log_append_pipeline_locked is manual-WAL only".into(),
             ));
         }
-        if let Some(reason) = state.apply_poison() {
-            return Err(Error::OutcomeUnknown(format!(
-                "statement not attempted: leader apply state poisoned ({reason}); \
-                 restart required"
-            )));
-        }
+        // As in `log_and_apply_locked`: a poisoned refusal happens
+        // before anything is logged (#688), so it is the read-only
+        // refusal, not an unknown outcome.
         if !state.is_write_allowed() {
             return Err(state.read_only_error());
         }

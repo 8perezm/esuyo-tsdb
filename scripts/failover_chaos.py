@@ -395,7 +395,7 @@ class Workload(threading.Thread):
         failures and 'rejected' for deterministic SQL errors."""
         code = getattr(exc, "sqlstate", None)
         msg = str(exc)
-        if code in ("25006", "40001", "08000", "08003", "08006", "08007"):
+        if code in ("25006", "40003", "08000", "08003", "08006", "08007"):
             return "unknown", msg
         if isinstance(exc, (psycopg.OperationalError, psycopg.InterfaceError)):
             return "unknown", msg

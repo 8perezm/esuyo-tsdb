@@ -935,17 +935,54 @@ where
 pub(super) async fn await_blocking_with_grace<T>(
     mut handle: tokio::task::JoinHandle<T>,
     token: &CancelToken,
+    may_write: bool,
 ) -> Result<T, ErrorInfo> {
     let mut cancelled_since: Option<std::time::Instant> = None;
     loop {
         tokio::select! {
             r = &mut handle => {
-                return r.map_err(|_| err_info("XX000", "internal engine error".to_string()));
+                return r.map_err(|_| {
+                    // A panicked engine task may have committed part
+                    // of a write before dying (#688): report an
+                    // unknown outcome, never a retryable code.
+                    if may_write {
+                        err_info(
+                            "40003",
+                            "internal engine error; outcome unknown — check whether \
+                             the write applied before retrying"
+                                .to_string(),
+                        )
+                    } else {
+                        err_info("XX000", "internal engine error".to_string())
+                    }
+                });
             }
             _ = tokio::time::sleep(Duration::from_millis(25)) => {
                 if token.is_cancelled() {
                     let since = *cancelled_since.get_or_insert_with(std::time::Instant::now);
                     if since.elapsed() >= CANCEL_GRACE {
+                        // The engine task is still running past the
+                        // grace bound and may yet commit (#688): a
+                        // write gets 40003, never the retryable
+                        // 57014 a cooperatively cancelled statement
+                        // (which returns its own Cancelled error
+                        // through the handle) safely carries.
+                        if may_write {
+                            let why = match token.check() {
+                                Err(e) => e.to_string(),
+                                Ok(()) => {
+                                    "canceling statement due to statement timeout".to_string()
+                                }
+                            };
+                            return Err(err_info(
+                                "40003",
+                                format!(
+                                    "{why}; outcome unknown — the statement is still \
+                                     running and may commit; check whether the write \
+                                     applied before retrying"
+                                ),
+                            ));
+                        }
                         return Err(match token.check() {
                             Err(e) => map_engine_error(&e),
                             Ok(()) => err_info(
@@ -983,9 +1020,10 @@ pub(super) fn schema_changed_retry_allowed(sql: &str) -> bool {
 }
 
 /// Typed failure of one blocking engine run: either the engine's
-/// own error (variant preserved, so callers can distinguish
-/// `SchemaChanged` from a same-SQLSTATE `OutcomeUnknown`) or a
-/// pg-layer failure (join error / cancel grace expiry).
+/// own error (variant preserved, so callers can distinguish the
+/// retryable `SchemaChanged` (40001) from `OutcomeUnknown`
+/// (40003)) or a pg-layer failure (join error / cancel grace
+/// expiry).
 pub(super) enum EngineRunError {
     Engine(EngineError),
     Info(Box<ErrorInfo>),
@@ -1074,6 +1112,17 @@ pub(super) fn is_write_statement(sql: &str) -> bool {
     )
 }
 
+/// Whether `sql` could change stored data when it completes (#688):
+/// the conservative complement of the plainly read-only heads, used
+/// only to decide the code reported when a cancelled engine task
+/// outlives its grace bound (or panics) — COMMIT, DDL, WITH-headed
+/// data-modifying statements and EXPLAIN ANALYZE all count as
+/// writes here even though they never take the writer lane above.
+pub(super) fn statement_may_write(sql: &str) -> bool {
+    let (word, _) = first_word(strip_leading_comments(sql));
+    !matches!(word.as_str(), "SELECT" | "SHOW" | "VALUES" | "TABLE")
+}
+
 async fn run_engine_blocking_typed<F>(
     engine: Arc<Engine>,
     token: Arc<CancelToken>,
@@ -1082,7 +1131,7 @@ async fn run_engine_blocking_typed<F>(
 where
     F: FnOnce(Arc<Engine>) -> crate::Result<QueryResult> + Send + 'static,
 {
-    run_engine_blocking_typed_lane(engine, token, f, false).await
+    run_engine_blocking_typed_lane(engine, token, f, false, false).await
 }
 
 pub(super) async fn run_engine_blocking_typed_lane<F>(
@@ -1090,6 +1139,7 @@ pub(super) async fn run_engine_blocking_typed_lane<F>(
     token: Arc<CancelToken>,
     f: F,
     write: bool,
+    may_write: bool,
 ) -> Result<QueryResult, EngineRunError>
 where
     F: FnOnce(Arc<Engine>) -> crate::Result<QueryResult> + Send + 'static,
@@ -1100,7 +1150,7 @@ where
         crate::sql::sessions::set_current_pid(pid);
         f(engine)
     });
-    match await_blocking_with_grace(handle, &token).await {
+    match await_blocking_with_grace(handle, &token, may_write).await {
         Ok(Ok(result)) => Ok(result),
         Ok(Err(e)) => Err(EngineRunError::Engine(e)),
         Err(info) => Err(EngineRunError::Info(Box::new(info))),
@@ -1612,9 +1662,13 @@ where
             drop_all_cursors(session);
             end_tx_params(session, true);
             cleanup_after_tx_end(client, session, false);
+            // Twin of the explicit COMMIT arm (query.rs): a panicked
+            // publish task may have committed (#688 F1).
             Err(err_info(
-                "XX000",
-                "internal error during COMMIT".to_string(),
+                "40003",
+                "internal error during COMMIT; outcome unknown — check \
+                 whether the transaction committed before retrying"
+                    .to_string(),
             ))
         }
     }

@@ -238,6 +238,7 @@ use self::core::select_preflight;
 use self::core::send_notice;
 use self::core::simple_piece_kind;
 use self::core::spawn_engine_blocking;
+use self::core::statement_may_write;
 use self::core::take_no_data_markers;
 use self::core::try_stream_select_response;
 use self::core::unquote_value;
