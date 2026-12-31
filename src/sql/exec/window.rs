@@ -864,49 +864,90 @@ fn window_range_frames(
 ) -> Result<Vec<Option<(usize, usize)>>> {
     let m = sorted.len();
     let nulls_first_eff = nulls_first.unwrap_or(desc);
-    let null_key = if nulls_first_eff {
-        RangeKey::NegInf
-    } else {
-        RangeKey::PosInf
+    // Frame keys keep NULL, ordinary values and NaN in distinct
+    // classes, ordered exactly as the window sort places them
+    // (NULLs by the NULLS FIRST/LAST placement, NaN as the greatest
+    // value: last among non-NULLs ASC, first DESC). The previous
+    // shared +-infinity sentinel for NULL and NaN broke this order
+    // whenever the NaN rank differed from the NULL rank (every
+    // computed-NaN key not sitting at the NULL end) and conflated
+    // NaN peers with NULL peers at the same end (#21). Offset bounds
+    // on a NULL or NaN current key collapse to that key's class
+    // (peers only, as for the old NULL sentinel); UNBOUNDED bounds
+    // extend past every class.
+    #[derive(Clone, Copy)]
+    enum FrameKey {
+        AllMin,
+        Null,
+        Val(RangeKey),
+        NaN,
+        AllMax,
+    }
+    let class_rank = |k: FrameKey| -> i16 {
+        match k {
+            FrameKey::AllMin => -1,
+            FrameKey::AllMax => 3,
+            FrameKey::Null => {
+                if nulls_first_eff {
+                    0
+                } else {
+                    2
+                }
+            }
+            FrameKey::Val(_) => match (desc, nulls_first_eff) {
+                (false, true) => 1,
+                (false, false) => 0,
+                (true, true) => 2,
+                (true, false) => 1,
+            },
+            FrameKey::NaN => match (desc, nulls_first_eff) {
+                (false, true) => 2,
+                (false, false) => 1,
+                (true, true) => 1,
+                (true, false) => 0,
+            },
+        }
+    };
+    let cmp_frame_key = |a: FrameKey, b: FrameKey| -> std::cmp::Ordering {
+        let (ra, rb) = (class_rank(a), class_rank(b));
+        if ra != rb {
+            return ra.cmp(&rb);
+        }
+        match (a, b) {
+            (FrameKey::Val(x), FrameKey::Val(y)) => x.cmp_key(y),
+            _ => std::cmp::Ordering::Equal,
+        }
     };
     let float_mode = sorted
         .iter()
         .any(|&r| matches!(order_vals[r], Value::Float(_)));
-    let mut keys: Vec<RangeKey> = Vec::with_capacity(m);
+    let mut keys: Vec<FrameKey> = Vec::with_capacity(m);
     for (pos, &row) in sorted.iter().enumerate() {
         if pos & (CHUNK_ROWS - 1) == 0 {
             check_token(cancel)?;
         }
         let v = &order_vals[row];
         keys.push(match v {
-            Value::Null => null_key,
-            Value::Float(f) if f.is_nan() => null_key,
-            Value::Float(f) => {
-                RangeKey::F(if desc { -*f } else { *f })
-            }
-            Value::Long(x) => {
-                if float_mode {
-                    let xf = *x as f64;
-                    RangeKey::F(if desc { -xf } else { xf })
-                } else {
-                    RangeKey::I(if desc {
-                        -i128::from(*x)
-                    } else {
-                        i128::from(*x)
-                    })
-                }
-            }
+            Value::Null => FrameKey::Null,
+            Value::Float(f) if f.is_nan() => FrameKey::NaN,
+            Value::Float(f) => FrameKey::Val(RangeKey::F(if desc { -*f } else { *f })),
+            Value::Long(x) => FrameKey::Val(if float_mode {
+                let xf = *x as f64;
+                RangeKey::F(if desc { -xf } else { xf })
+            } else if desc {
+                RangeKey::I(-i128::from(*x))
+            } else {
+                RangeKey::I(i128::from(*x))
+            }),
             Value::Timestamp(ns) | Value::TimestampTz(ns) | Value::Date(ns) => {
-                if float_mode {
+                FrameKey::Val(if float_mode {
                     let xf = *ns as f64;
                     RangeKey::F(if desc { -xf } else { xf })
+                } else if desc {
+                    RangeKey::I(-i128::from(*ns))
                 } else {
-                    RangeKey::I(if desc {
-                        -i128::from(*ns)
-                    } else {
-                        i128::from(*ns)
-                    })
-                }
+                    RangeKey::I(i128::from(*ns))
+                })
             }
             other => {
                 return Err(Error::TypeError(format!(
@@ -915,25 +956,30 @@ fn window_range_frames(
             }
         });
     }
-    let shifted = |cur: RangeKey, bound: FrameBound| -> Result<RangeKey> {
+    let shifted = |cur: FrameKey, bound: FrameBound| -> Result<FrameKey> {
         Ok(match bound {
-            FrameBound::UnboundedPreceding => RangeKey::NegInf,
-            FrameBound::UnboundedFollowing => RangeKey::PosInf,
+            FrameBound::UnboundedPreceding => FrameKey::AllMin,
+            FrameBound::UnboundedFollowing => FrameKey::AllMax,
             FrameBound::CurrentRow => cur,
-            FrameBound::RangePreceding(d) => {
-                if float_mode {
-                    cur.sub_f(f64::from_bits(d as u64))
+            FrameBound::RangePreceding(d) => match cur {
+                FrameKey::Val(t) => FrameKey::Val(if float_mode {
+                    t.sub_f(f64::from_bits(d as u64))
                 } else {
-                    cur.sub_i(i128::from(d))
-                }
-            }
-            FrameBound::RangeFollowing(d) => {
-                if float_mode {
-                    cur.add_f(f64::from_bits(d as u64))
+                    t.sub_i(i128::from(d))
+                }),
+                // NULL/NaN current key: an offset bound stays at the
+                // peer class (PostgreSQL compares NaN with NaN and
+                // keeps NULL frames within the NULL peer group).
+                other => other,
+            },
+            FrameBound::RangeFollowing(d) => match cur {
+                FrameKey::Val(t) => FrameKey::Val(if float_mode {
+                    t.add_f(f64::from_bits(d as u64))
                 } else {
-                    cur.add_i(i128::from(d))
-                }
-            }
+                    t.add_i(i128::from(d))
+                }),
+                other => other,
+            },
             FrameBound::Preceding(_) | FrameBound::Following(_) => {
                 return Err(Error::Unsupported(
                     "row-count offset in a RANGE frame (use ROWS, or an interval/numeric RANGE offset)"
@@ -951,10 +997,10 @@ fn window_range_frames(
         let cur = keys[pos];
         let lo = shifted(cur, fr.start)?;
         let hi = shifted(cur, fr.end)?;
-        while r_excl < m && keys[r_excl].cmp_key(hi) != std::cmp::Ordering::Greater {
+        while r_excl < m && cmp_frame_key(keys[r_excl], hi) != std::cmp::Ordering::Greater {
             r_excl += 1;
         }
-        while l_ptr < m && keys[l_ptr].cmp_key(lo) == std::cmp::Ordering::Less {
+        while l_ptr < m && cmp_frame_key(keys[l_ptr], lo) == std::cmp::Ordering::Less {
             l_ptr += 1;
         }
         frames.push(if l_ptr < r_excl {

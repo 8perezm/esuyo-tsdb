@@ -2529,6 +2529,7 @@ mod tests {
             deleted_count: 1,
             bitmap_len: 1,
             crc32c: crate::partition::crc32c_fast(&bitmap),
+            seq: 0,
         };
         let manifest_with = |deleted: Option<crate::manifest::ManifestOverlay>| {
             crate::manifest::PartitionManifest {

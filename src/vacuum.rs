@@ -519,6 +519,11 @@ fn build_vacuum_generation_inner(
     // (raw outputs publish it; compressed outputs publish the
     // run-based CRC instead — see `body_crc` below).
     let mut body_crc_stream = crate::partition::Crc32cStream::new();
+    // Issue #560 round 5: fused cluster-column CRC for `.parted`
+    // (the cluster column name is resolved up front; the parted
+    // file is only saved when offsets exist).
+    let vacuum_cluster_col = crate::attributes::read_cluster(root);
+    let mut cluster_col_crc = crate::partition::Crc32cParallel4::new(body_survivors as u64 * 4);
     for def in schema {
         // UPDATE bake: a patched row's replacement cell is written
         // instead of its raw base cell (deleted rows are absent from
@@ -557,6 +562,8 @@ fn build_vacuum_generation_inner(
                 body_survivors,
                 64 * 1024,
                 std::time::Duration::from_millis(2),
+                (def.name == vacuum_cluster_col.as_deref().unwrap_or(""))
+                    .then_some(&mut cluster_col_crc),
             )?;
         }
         std::thread::yield_now();
@@ -565,10 +572,16 @@ fn build_vacuum_generation_inner(
         fault_checkpoint(2)?;
     }
     if let (Some(offsets), Some(col)) = (&new_offsets, crate::attributes::read_cluster(root)) {
-        let pi = crate::attributes::PartedIndex::new(offsets.clone(), body_survivors, num_symbols)
-            .ok_or_else(|| {
-                Error::CorruptColumnFile("internal: vacuum parted offsets failed validation".into())
-            })?;
+        let mut pi =
+            crate::attributes::PartedIndex::new(offsets.clone(), body_survivors, num_symbols)
+                .ok_or_else(|| {
+                    Error::CorruptColumnFile(
+                        "internal: vacuum parted offsets failed validation".into(),
+                    )
+                })?;
+        // Issue #560 round 5: stamp the CRC of the body bytes just
+        // written (fused into the cluster column's permuted write).
+        pi.set_source_crc(cluster_col_crc.finish());
         pi.save(&tmp_dir, &col)?;
     }
     // `.gidx` deliberately NOT copied: rebuilt lazily on first use
@@ -959,6 +972,7 @@ mod tests {
             deleted_count: 2,
             bitmap_len: 1,
             crc32c: crc,
+            seq: 0,
         };
         ptr.write_atomic(&root).expect("write pointer");
 
@@ -1018,6 +1032,7 @@ mod tests {
             deleted_count: 1,
             bitmap_len: 1,
             crc32c: crc,
+            seq: 0,
         }
         .write_atomic(&root)
         .expect("write pointer");
@@ -1084,6 +1099,7 @@ mod tests {
             deleted_count: 1,
             bitmap_len: 1,
             crc32c: crc,
+            seq: 0,
         }
         .write_atomic(&root)
         .expect("pointer");

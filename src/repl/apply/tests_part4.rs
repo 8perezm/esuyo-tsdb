@@ -2015,7 +2015,9 @@ fn boot_replays_appends_between_synced_and_applied_613() {
 /// `DeleteCommit` in the window flips `.deleted` back to its own
 /// bitmap, un-deleting the intervening rows (`px=10 resurrected`
 /// in `review_delete_manual`). A superseded delete commit whose
-/// on-disk pointer already names a newer txid must land as a no-op.
+/// on-disk pointer was written by a later log record must land as
+/// a no-op (#676: ordering by the pointer's `seq=` log position,
+/// not by txid).
 #[test]
 fn boot_replay_window_delete_does_not_resurrect_intervening_tombstone_613() {
     use crate::QueryResult;
@@ -2089,11 +2091,16 @@ fn boot_replay_window_delete_does_not_resurrect_intervening_tombstone_613() {
         assert_eq!(px613d(&engine), vec![10.0, 20.0, 40.0], "baseline delete live");
         // Intervening tombstone lands on disk only (rows 0 and 2),
         // preserving every other pointer field — the shape the
-        // manual-DELETE review test builds.
+        // manual-DELETE review test builds. #676: the intervening
+        // pointer is newer by LOG POSITION (its `seq=` stamp is
+        // past the baseline record's seq), which is the ordering
+        // the replay guard now uses; its txid being larger is
+        // incidental and no longer load-bearing.
+        let baseline_seq = state.persisted_applied_seq();
         let pointer_path = part.join(".deleted");
         let text = std::fs::read_to_string(&pointer_path).expect("read .deleted");
         let f: Vec<&str> = text.split_whitespace().collect();
-        assert_eq!(f.len(), 11, "pointer line fields: {text:?}");
+        assert_eq!(f.len(), 12, "pointer line fields: {text:?}");
         let old_txid: u64 = f[1].parse().expect("txid");
         let new_txid = old_txid + 777_000;
         let bitmap = [0b0000_0101u8];
@@ -2105,7 +2112,7 @@ fn boot_replay_window_delete_does_not_resurrect_intervening_tombstone_613() {
         std::fs::write(part.join(format!(".del-{new_txid}.bm")), bitmap)
             .expect("write intervening bitmap");
         let line = format!(
-            "v1 {} {} {} {} {} {} {} {} {} {:08x}\n",
+            "v1 {} {} {} {} {} {} {} {} {} {:08x} seq={}\n",
             new_txid,
             f[2],
             f[3],
@@ -2115,7 +2122,8 @@ fn boot_replay_window_delete_does_not_resurrect_intervening_tombstone_613() {
             f[7],
             2,
             bitmap.len(),
-            crate::ops::crc32c(&bitmap)
+            crate::ops::crc32c(&bitmap),
+            baseline_seq + 777_000
         );
         let tmp = part.join(".deleted.tmp");
         std::fs::write(&tmp, line).expect("write .deleted.tmp");
@@ -2131,4 +2139,325 @@ fn boot_replay_window_delete_does_not_resurrect_intervening_tombstone_613() {
         "px=10 resurrected by window delete re-apply"
     );
     eprintln!("boot_replay_window_delete_does_not_resurrect_intervening_tombstone_613: N=1");
+}
+
+/// #676: txids are NOT ordered by log position (`new_tx_id` is seeded
+/// from time+pid per process, so after a restart or a leader change a
+/// later DELETE can draw a much smaller txid than an earlier one).
+/// Applying txid 200 and then, at a later log position, txid 100 with
+/// a cumulative superset bitmap must publish the txid-100 pointer.
+/// Pre-fix (#613's txid comparison) the second commit lands as a
+/// no-op: the pointer stays at 200 and its rows stay deleted while
+/// the acked second delete is silently lost (and the leader's
+/// superseded-GC then unlinks the payload the pointer still names).
+#[test]
+fn delete_apply_smaller_txid_later_seq_676() {
+    use crate::QueryResult;
+
+    let dir = tempfile::tempdir().expect("tempdir");
+    let root = dir.path().to_path_buf();
+    let state = ReplState::new(
+        root.clone(),
+        ReplConfig {
+            mode: ReplMode::Manual,
+            node_id: "delete-txid-order-676".to_string(),
+            initial_role: Some(Role::Leader),
+            ..Default::default()
+        },
+    )
+    .expect("repl state");
+    let _ = state.set_role(Role::Leader);
+    let engine = Arc::new(
+        Engine::open_with_options(
+            &root,
+            EngineOptions {
+                replication: Some(Arc::clone(&state)),
+                ..Default::default()
+            },
+        )
+        .expect("engine"),
+    );
+    engine
+        .execute("CREATE TABLE t (ts TIMESTAMP, sym SYMBOL, px DOUBLE)")
+        .expect("create");
+    engine
+        .execute(
+            "INSERT INTO t VALUES \
+             ('2026-12-11 10:00:00','AAA',1.5), \
+             ('2026-12-11 10:00:01','BBB',2.5), \
+             ('2026-12-11 10:00:02','CCC',3.5)",
+        )
+        .expect("seed");
+
+    let date = Date::new(2026, 12, 11).expect("date");
+    let part_root = root.join("2026.12.11").join("t");
+    let handle = engine.lookup_table("t").expect("handle");
+    let layout = handle
+        .current_layout_desc_for_date(date)
+        .expect("live layout");
+    let apply_delete = |engine: &Engine, txid: u64, bitmap: Vec<u8>, deleted_count: u64| {
+        let record = crate::repl::RecordKind::DeleteCommit {
+            txid,
+            table: "t".to_string(),
+            schema_version: handle.schema_version(),
+            now_ns: 0,
+            partitions: vec![crate::repl::DeletePartitionCommit {
+                date,
+                layout,
+                snapshot_end: 3,
+                deleted_count,
+                bitmap,
+            }],
+        };
+        let _lock = engine.repl_write_lock().lock();
+        engine.log_and_apply_locked(record)
+    };
+    let syms = |engine: &Engine| -> Vec<String> {
+        match engine.execute("SELECT sym FROM t ORDER BY ts").expect("select") {
+            QueryResult::Rows(rs) => rs
+                .to_text_rows()
+                .into_iter()
+                .map(|r| r[0].clone().expect("sym"))
+                .collect(),
+            other => panic!("select must return rows, got {other:?}"),
+        }
+    };
+
+    // First delete (row 1) under the larger txid.
+    apply_delete(&engine, 200, vec![0b0000_0010], 1).expect("apply txid 200");
+    assert_eq!(syms(&engine), ["AAA", "CCC"], "BBB deleted by txid 200");
+
+    // Second delete (rows 1+2, cumulative) under a smaller txid at a
+    // later log position: log order, not txid order, must win.
+    apply_delete(&engine, 100, vec![0b0000_0110], 2).expect("apply txid 100");
+    assert_eq!(
+        syms(&engine),
+        ["AAA"],
+        "CCC must be deleted by the later-seq txid-100 commit"
+    );
+    let pointer = crate::partition::DeletedPointer::read_from(&part_root)
+        .expect("read pointer")
+        .expect("pointer present");
+    assert_eq!(
+        pointer.txid, 100,
+        "live pointer must name the later-seq commit"
+    );
+    assert!(
+        part_root.join(".del-100.bm").is_file(),
+        "payload for the live pointer must exist"
+    );
+    eprintln!("delete_apply_smaller_txid_later_seq_676 cases examined: N=1");
+}
+
+/// #676 UPDATE twin of
+/// [`delete_apply_smaller_txid_later_seq_676`]: a smaller txid at a
+/// later log position must publish its patch pointer, not be skipped
+/// as "superseded" by txid comparison.
+#[test]
+fn update_apply_smaller_txid_later_seq_676() {
+    use crate::QueryResult;
+
+    let dir = tempfile::tempdir().expect("tempdir");
+    let root = dir.path().to_path_buf();
+    let state = ReplState::new(
+        root.clone(),
+        ReplConfig {
+            mode: ReplMode::Manual,
+            node_id: "update-txid-order-676".to_string(),
+            initial_role: Some(Role::Leader),
+            ..Default::default()
+        },
+    )
+    .expect("repl state");
+    let _ = state.set_role(Role::Leader);
+    let engine = Arc::new(
+        Engine::open_with_options(
+            &root,
+            EngineOptions {
+                replication: Some(Arc::clone(&state)),
+                ..Default::default()
+            },
+        )
+        .expect("engine"),
+    );
+    engine
+        .execute("CREATE TABLE t (ts TIMESTAMP, sym SYMBOL, px DOUBLE)")
+        .expect("create");
+    engine
+        .execute(
+            "INSERT INTO t VALUES \
+             ('2026-12-11 10:00:00','AAA',1.5), \
+             ('2026-12-11 10:00:01','BBB',2.5), \
+             ('2026-12-11 10:00:02','CCC',3.5)",
+        )
+        .expect("seed");
+
+    let date = Date::new(2026, 12, 11).expect("date");
+    let part_root = root.join("2026.12.11").join("t");
+    let handle = engine.lookup_table("t").expect("handle");
+    let layout = handle
+        .current_layout_desc_for_date(date)
+        .expect("live layout");
+    let apply_update = |engine: &Engine, txid: u64, value: f64| {
+        let record = crate::repl::RecordKind::UpdateCommit {
+            txid,
+            table: "t".to_string(),
+            schema_version: handle.schema_version(),
+            now_ns: 0,
+            partitions: vec![crate::repl::UpdatePartitionCommit {
+                date,
+                layout,
+                snapshot_end: 3,
+                patches: vec![crate::repl::UpdateColumnPatch {
+                    column: "px".to_string(),
+                    positions: vec![0],
+                    values: crate::types::ColumnData::Float(vec![value]),
+                }],
+            }],
+        };
+        let _lock = engine.repl_write_lock().lock();
+        engine.log_and_apply_locked(record)
+    };
+    let px0 = |engine: &Engine| -> f64 {
+        match engine.execute("SELECT px FROM t ORDER BY ts").expect("select") {
+            QueryResult::Rows(rs) => rs.to_text_rows()[0][0]
+                .as_deref()
+                .expect("px present")
+                .parse::<f64>()
+                .expect("px text"),
+            other => panic!("select must return rows, got {other:?}"),
+        }
+    };
+
+    apply_update(&engine, 200, 9.5).expect("apply txid 200");
+    assert_eq!(px0(&engine), 9.5, "txid 200 patch live");
+    apply_update(&engine, 100, 8.5).expect("apply txid 100");
+    assert_eq!(
+        px0(&engine),
+        8.5,
+        "later-seq txid-100 patch must win over txid 200"
+    );
+    let pointer = crate::partition::UpdatedPointer::read_from(&part_root)
+        .expect("read pointer")
+        .expect("pointer present");
+    assert_eq!(
+        pointer.txid, 100,
+        "live .updated pointer must name the later-seq commit"
+    );
+    assert!(
+        part_root.join(".upd-100.bin").is_file(),
+        "patch file for the live pointer must exist"
+    );
+    eprintln!("update_apply_smaller_txid_later_seq_676 cases examined: N=1");
+}
+
+/// #676 end-to-end (the soak shape): on a manual-WAL leader, rewrite
+/// the live `.deleted` pointer to the largest possible txid (and
+/// rename its bitmap to match — the pointer CRC covers only the
+/// bitmap bytes), modelling a predecessor delete issued by a process
+/// whose time/pid seed drew a bigger id. The next leader DELETE
+/// draws a smaller txid. Pre-fix the apply skips the new commit by
+/// txid comparison and the leader's superseded-GC unlinks the bitmap
+/// the unchanged pointer still names: after a reopen the partition
+/// refuses reads with "bitmap file .del-<id>.bm missing for live
+/// pointer". Post-fix the later log position wins and the reopened
+/// node reads only the surviving row.
+#[test]
+fn manual_leader_delete_after_huge_txid_pointer_676() {
+    use crate::QueryResult;
+
+    fn open676(root: &std::path::Path) -> Arc<Engine> {
+        let state = ReplState::new(
+            root.to_path_buf(),
+            ReplConfig {
+                mode: ReplMode::Manual,
+                node_id: "manual-leader-txid-676".to_string(),
+                initial_role: Some(Role::Leader),
+                ..Default::default()
+            },
+        )
+        .expect("repl state");
+        let _ = state.set_role(Role::Leader);
+        Arc::new(
+            Engine::open_with_options(
+                root,
+                EngineOptions {
+                    replication: Some(Arc::clone(&state)),
+                    ..Default::default()
+                },
+            )
+            .expect("engine"),
+        )
+    }
+    fn syms676(engine: &Engine) -> Vec<String> {
+        match engine.execute("SELECT sym FROM t ORDER BY ts").expect("select") {
+            QueryResult::Rows(rs) => rs
+                .to_text_rows()
+                .into_iter()
+                .map(|r| r[0].clone().expect("sym"))
+                .collect(),
+            other => panic!("select must return rows, got {other:?}"),
+        }
+    }
+
+    let dir = tempfile::tempdir().expect("tempdir");
+    let root = dir.path().to_path_buf();
+    let part = root.join("2026.12.11").join("t");
+    {
+        let engine = open676(&root);
+        engine
+            .execute("CREATE TABLE t (ts TIMESTAMP, sym SYMBOL, px DOUBLE)")
+            .expect("create");
+        engine
+            .execute(
+                "INSERT INTO t VALUES \
+                 ('2026-12-11 10:00:00','AAA',1.5), \
+                 ('2026-12-11 10:00:01','BBB',2.5), \
+                 ('2026-12-11 10:00:02','CCC',3.5)",
+            )
+            .expect("seed");
+        engine
+            .execute("DELETE FROM t WHERE sym = 'BBB'")
+            .expect("baseline delete");
+        assert_eq!(syms676(&engine), ["AAA", "CCC"], "baseline delete live");
+    }
+    // Rewrite the live pointer's txid to u64::MAX and rename the
+    // bitmap to match (CRC covers bitmap bytes only).
+    let pointer_path = part.join(".deleted");
+    let text = std::fs::read_to_string(&pointer_path).expect("read .deleted");
+    let f: Vec<&str> = text.split_whitespace().collect();
+    let old_txid: u64 = f[1].parse().expect("txid");
+    let line = text.replacen(&format!(" {old_txid} "), " 18446744073709551615 ", 1);
+    let huge_tmp = part.join(".del-18446744073709551615.bm");
+    std::fs::rename(
+        part.join(format!(".del-{old_txid}.bm")),
+        &huge_tmp,
+    )
+    .expect("rename bitmap to huge txid");
+    let tmp = part.join(".deleted.tmp");
+    std::fs::write(&tmp, line).expect("write .deleted.tmp");
+    std::fs::rename(&tmp, &pointer_path).expect("flip .deleted");
+
+    // Reopen (fresh pointer load) and delete the remaining row via
+    // the manual-WAL leader path (apply + leader superseded-GC).
+    {
+        let engine = open676(&root);
+        assert_eq!(
+            syms676(&engine),
+            ["AAA", "CCC"],
+            "huge-txid predecessor delete live after reopen"
+        );
+        engine
+            .execute("DELETE FROM t WHERE sym = 'CCC'")
+            .expect("second delete");
+        assert_eq!(syms676(&engine), ["AAA"], "second delete live");
+    }
+    // Reopen again: a fresh load must not fence on a dangling pointer.
+    let engine = open676(&root);
+    assert_eq!(
+        syms676(&engine),
+        ["AAA"],
+        "both deletes must survive a fresh load (no dangling live pointer)"
+    );
+    eprintln!("manual_leader_delete_after_huge_txid_pointer_676 cases examined: N=1");
 }

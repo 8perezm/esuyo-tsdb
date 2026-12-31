@@ -530,6 +530,7 @@ pub(crate) fn write_permuted_column(
     crc: &mut crate::partition::Crc32cStream,
     patch: Option<&crate::partition::UpdatedColumnPatch>,
     crc_rows: usize,
+    col_crc: Option<&mut crate::partition::Crc32cParallel4>,
 ) -> Result<()> {
     write_permuted_column_inner(
         storage,
@@ -541,6 +542,7 @@ pub(crate) fn write_permuted_column(
         crc_rows,
         1 << 20,
         Duration::ZERO,
+        col_crc,
     )
 }
 
@@ -561,9 +563,10 @@ pub(crate) fn write_permuted_column_throttled(
     crc_rows: usize,
     chunk_rows: usize,
     pause: Duration,
+    col_crc: Option<&mut crate::partition::Crc32cParallel4>,
 ) -> Result<()> {
     write_permuted_column_inner(
-        storage, def, perm, out_path, crc, patch, crc_rows, chunk_rows, pause,
+        storage, def, perm, out_path, crc, patch, crc_rows, chunk_rows, pause, col_crc,
     )
 }
 
@@ -577,6 +580,7 @@ fn write_permuted_column_inner(
     crc_rows: usize,
     chunk_rows: usize,
     pause: Duration,
+    mut col_crc: Option<&mut crate::partition::Crc32cParallel4>,
 ) -> Result<()> {
     let chunk_rows = chunk_rows.max(1);
     let width = def.require_fixed_width()?;
@@ -613,6 +617,9 @@ fn write_permuted_column_inner(
                 let take = crc_left.min(chunk.len());
                 if take > 0 {
                     crc.update(&buf[..take * width]);
+                    if let Some(cc) = col_crc.as_deref_mut() {
+                        cc.update(&buf[..take * width]);
+                    }
                     crc_left -= take;
                 }
                 writer.write_all(&buf)?;
@@ -630,6 +637,9 @@ fn write_permuted_column_inner(
                 let take = crc_left.min(n);
                 if take > 0 {
                     crc.update(&buf[..take * width]);
+                    if let Some(cc) = col_crc.as_deref_mut() {
+                        cc.update(&buf[..take * width]);
+                    }
                     crc_left -= take;
                 }
                 writer.write_all(&buf[..n * width])?;
@@ -934,6 +944,10 @@ pub fn seal_partition_dir(
     // rebuilt lazily by `Partition::group_index` when needed). The
     // writers accumulate the body-content CRC in schema order.
     let mut body_crc_stream = crate::partition::Crc32cStream::new();
+    // Issue #560 round 5: the cluster column's own CRC is fused
+    // into its permuted write (the stamp `.parted` carries),
+    // avoiding a separate readback pass over the written column.
+    let mut cluster_col_crc = crate::partition::Crc32cParallel4::new(perm.len() as u64 * 4);
     for def in schema {
         let patch = updated
             .as_deref()
@@ -957,6 +971,7 @@ pub fn seal_partition_dir(
                 &mut body_crc_stream,
                 patch,
                 perm.len(),
+                (def.name == cluster_col).then_some(&mut cluster_col_crc),
             )?;
         }
     }
@@ -965,9 +980,15 @@ pub fn seal_partition_dir(
     }
     fault_checkpoint(2)?;
 
-    let parted = PartedIndex::new(offsets.clone(), survivors, num_symbols).ok_or_else(|| {
-        Error::CorruptColumnFile("internal: parted offsets failed validation".to_string())
-    })?;
+    let mut parted =
+        PartedIndex::new(offsets.clone(), survivors, num_symbols).ok_or_else(|| {
+            Error::CorruptColumnFile("internal: parted offsets failed validation".to_string())
+        })?;
+    // Issue #560 round 5: stamp the CRC of the body bytes just
+    // written (fused into the cluster column's permuted write),
+    // so the serving/recovery gates can verify this file against
+    // the live column wherever it came from.
+    parted.set_source_crc(cluster_col_crc.finish());
     parted.save(&tmp_dir, cluster_col)?;
     fsync_dir(&tmp_dir)?;
     fault_checkpoint(3)?;
@@ -1235,6 +1256,8 @@ pub(crate) fn build_sealed_generation(
     }
     // The writers accumulate the body-content CRC in schema order.
     let mut body_crc_stream = crate::partition::Crc32cStream::new();
+    // Issue #560 round 5: fused cluster-column CRC for `.parted`.
+    let mut cluster_col_crc = crate::partition::Crc32cParallel4::new(perm.len() as u64 * 4);
     for def in schema {
         // Variable numeric columns are an (offsets, blob) pair with no
         // fixed width: dispatch exactly like `seal_partition_dir`, or
@@ -1262,15 +1285,20 @@ pub(crate) fn build_sealed_generation(
                 &mut body_crc_stream,
                 patch,
                 perm.len(),
+                (def.name == cluster_col).then_some(&mut cluster_col_crc),
             )?;
         }
     }
     if honor_fault {
         fault_checkpoint(2)?;
     }
-    let parted = PartedIndex::new(offsets.clone(), body_rows, num_symbols).ok_or_else(|| {
-        Error::CorruptColumnFile("internal: parted offsets failed validation".to_string())
-    })?;
+    let mut parted =
+        PartedIndex::new(offsets.clone(), body_rows, num_symbols).ok_or_else(|| {
+            Error::CorruptColumnFile("internal: parted offsets failed validation".to_string())
+        })?;
+    // Issue #560 round 5: stamp the CRC of the body bytes just
+    // written (fused into the cluster column's permuted write).
+    parted.set_source_crc(cluster_col_crc.finish());
     parted.save(&tmp_dir, cluster_col)?;
     fsync_dir(&tmp_dir)?;
     if honor_fault {

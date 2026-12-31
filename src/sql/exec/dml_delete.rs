@@ -930,8 +930,8 @@ fn execute_delete_once(
     maintain_pk_index: bool,
 ) -> Result<QueryResult> {
     use crate::partition::{
-        current_layout_desc, deleted_bitmap_file_name, live_generation_name,
-        DeleteJournalPartition, DeletedBitmap, DeletedPointer, DeletedState, UpdatedPointer,
+        current_layout_desc, live_generation_name, DeleteJournalPartition, DeletedBitmap,
+        DeletedPointer, DeletedState, UpdatedPointer,
     };
 
     // Standalone, manual WAL and Raft all share this scan (§7); only the
@@ -1882,17 +1882,9 @@ fn execute_delete_once(
     }
 
     // GC superseded bitmap files (best effort; §18 orphan GC is
-    // the backstop).
-    for s in &staged {
-        if s.prev_had_bitmap {
-            if let Some(prev_txid) = s.prev_txid {
-                if prev_txid != txid {
-                    let _ =
-                        std::fs::remove_file(s.part_root.join(deleted_bitmap_file_name(prev_txid)));
-                }
-            }
-        }
-    }
+    // the backstop). #676: guarded — never unlink a payload the
+    // live pointer still names.
+    gc_superseded_delete_bitmaps(&staged, txid);
 
     // Standalone DELETE maintains the PRIMARY KEY index by rebuilding
     // from the post-commit live rows. The bounded path rebuilt
@@ -2785,14 +2777,20 @@ where
 
 /// Best-effort removal of the bitmap files superseded by a committed
 /// DELETE (recovery's orphan-GC is the backstop, §18 step 5).
+/// #676: each unlink re-reads the live pointer under the partition
+/// writer guard and is skipped while the pointer still names the
+/// predecessor payload — the executing leader must never assume
+/// its apply flipped the pointer (a skipped or not-yet-applied
+/// commit leaves the predecessor live, and unlinking its bitmap
+/// was the soak-316b node-3 corruption).
 fn gc_superseded_delete_bitmaps(staged: &[StagedDelete], txid: u64) {
     for s in staged {
         if s.prev_had_bitmap {
             if let Some(prev_txid) = s.prev_txid {
                 if prev_txid != txid {
-                    let _ = std::fs::remove_file(
-                        s.part_root
-                            .join(crate::partition::deleted_bitmap_file_name(prev_txid)),
+                    crate::partition::remove_deleted_bitmap_if_unreferenced(
+                        &s.part_root,
+                        prev_txid,
                     );
                 }
             }

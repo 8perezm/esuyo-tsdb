@@ -1625,8 +1625,9 @@ impl<'a> ExprPlanner<'a> {
                     ));
                 } else if arg_tys[1] == SqlType::Text && arg_tys.len() == 2 {
                     // PostgreSQL: date_trunc(unknown, unknown) is not
-                    // unique (timestamp vs timestamptz overloads).
-                    return Err(Error::UndefinedFunction(
+                    // unique (timestamp vs timestamptz overloads) —
+                    // 42725 (ambiguous_function), #653.
+                    return Err(Error::AmbiguousFunction(
                         "function date_trunc(unknown, unknown) is not unique".into(),
                     ));
                 } else if arg_tys.len() == 3 && !is_textish(arg_tys[2]) {
@@ -2371,8 +2372,9 @@ impl<'a> ExprPlanner<'a> {
                 arity((2, 2))?;
                 if arg_tys[0] == SqlType::Text {
                     // PostgreSQL: to_char(unknown, unknown) is not
-                    // unique across its many overloads (#630).
-                    return Err(Error::UndefinedFunction(
+                    // unique across its many overloads (#630) —
+                    // 42725 (ambiguous_function), #653.
+                    return Err(Error::AmbiguousFunction(
                         "function to_char(unknown, unknown) is not unique".into(),
                     ));
                 }

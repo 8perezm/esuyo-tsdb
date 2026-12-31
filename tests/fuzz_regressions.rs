@@ -979,6 +979,80 @@ fn m4_m5_window_groups_exclude() {
     }
 }
 
+/// #21: RANGE frame offset bounds over a computed NaN ORDER BY key
+/// (NaN produced by an expression, never stored). PostgreSQL sorts
+/// NaN as the greatest value (NaN peers are frames of their own);
+/// the frame-key sentinel must not place NaN at the NULL end.
+/// Expected values are PostgreSQL 18.7 (verified with the oracle).
+#[test]
+fn range_offset_frame_computed_nan_key() {
+    let engine = Engine::in_memory();
+    ok(
+        &engine,
+        "CREATE TABLE tf (id INT, o DOUBLE PRECISION, v DOUBLE PRECISION)",
+    );
+    ok(
+        &engine,
+        "INSERT INTO tf VALUES (1,10.0,5.0),(2,20.0,-7.0),(3,20.0,11.0),(4,NULL,NULL),(5,30.0,4.0),(6,20.0,4.0)",
+    );
+    let nan_key = "CASE WHEN id IN (2,5) THEN 'Infinity'::float8 - 'Infinity'::float8 ELSE o END";
+    let second = |sql: &str| -> Vec<Value> {
+        value_rows(&engine, sql)
+            .iter()
+            .map(|r| r[1].clone())
+            .collect()
+    };
+    // DESC NULLS LAST: NaN rows sort first (greatest value), and a
+    // NaN current row's offset frame is its NaN peer group (-7+4).
+    assert_eq!(
+        second(&format!("SELECT id, sum(v) OVER (ORDER BY {nan_key} DESC NULLS LAST RANGE BETWEEN CURRENT ROW AND 2 FOLLOWING) FROM tf ORDER BY id")),
+        vec![
+            Value::Float(5.0),
+            Value::Float(-3.0),
+            Value::Float(15.0),
+            Value::Null,
+            Value::Float(-3.0),
+            Value::Float(15.0)
+        ]
+    );
+    // ASC NULLS LAST EXCLUDE CURRENT ROW: NaN frame minus current.
+    assert_eq!(
+        second(&format!("SELECT id, sum(v) OVER (ORDER BY {nan_key} ASC NULLS LAST RANGE BETWEEN CURRENT ROW AND 2 FOLLOWING EXCLUDE CURRENT ROW) FROM tf ORDER BY id")),
+        vec![
+            Value::Null,
+            Value::Float(4.0),
+            Value::Float(4.0),
+            Value::Null,
+            Value::Float(-7.0),
+            Value::Float(11.0)
+        ]
+    );
+    // ASC NULLS FIRST EXCLUDE GROUP: every frame is only its own
+    // peer group (NULL, value-20, NaN included), so all sums empty.
+    assert_eq!(
+        second(&format!("SELECT id, sum(v) OVER (ORDER BY {nan_key} ASC NULLS FIRST RANGE BETWEEN CURRENT ROW AND 2 FOLLOWING EXCLUDE GROUP) FROM tf ORDER BY id")),
+        vec![Value::Null; 6]
+    );
+    // NULL keys keep peer-group RANGE offset frames (unchanged).
+    ok(
+        &engine,
+        "CREATE TABLE tn (id INT, o DOUBLE PRECISION, v DOUBLE PRECISION)",
+    );
+    ok(
+        &engine,
+        "INSERT INTO tn VALUES (1,10.0,1.0),(2,NULL,2.0),(3,NULL,4.0),(4,30.0,8.0)",
+    );
+    assert_eq!(
+        second("SELECT id, sum(v) OVER (ORDER BY o ASC NULLS LAST RANGE BETWEEN 1 PRECEDING AND 1 FOLLOWING) FROM tn ORDER BY id"),
+        vec![
+            Value::Float(1.0),
+            Value::Float(6.0),
+            Value::Float(6.0),
+            Value::Float(8.0)
+        ]
+    );
+}
+
 /// L3: `least`/`greatest` return the winning argument converted to
 /// the common type but without applying a numeric typmod — the
 /// winner keeps its own scale (PostgreSQL 18.7).

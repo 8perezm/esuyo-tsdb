@@ -685,7 +685,16 @@ fn pinreg_shapes_entries_bounded_by_live_mappings() {
                  counted before the statement (leak beyond live mappings)"
         );
         drop(engine);
-        let after_engine_drop = pinreg_entries(tracked);
+        // #674 (same class, observed in the gate r2 whole-lib run:
+        // vacuum shape left 3 at a single sample after drop under
+        // load ~15): poll to zero with a deadline instead of one
+        // sample; a genuine leak never reaches zero.
+        let reclaim_deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+        let mut after_engine_drop = pinreg_entries(tracked);
+        while after_engine_drop > 0 && std::time::Instant::now() < reclaim_deadline {
+            std::thread::sleep(std::time::Duration::from_millis(10));
+            after_engine_drop = pinreg_entries(tracked);
+        }
         println!("PINREG470_SHAPE {shape} after_engine_drop={after_engine_drop}");
         assert_eq!(
             after_engine_drop, 0,
@@ -815,10 +824,23 @@ fn pinreg_follower_apply_drop_reclaims_keys() {
         "follower entries exceed live pins after apply: {immediate} > {sum_before}"
     );
     drop(follower);
+    // #674: dropping the engine does not release every cached
+    // mapping synchronously — snapshots/background holders drop
+    // their pins asynchronously, and under full-parallel load
+    // that finishing work can land just after a single sample
+    // (`left: 2, right: 0`). Poll on the real condition with a
+    // deadline: the keys must reach zero with no live holder,
+    // and a genuine leak never does.
+    let reclaim_deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+    let mut remaining = pinreg_entries(&pinned_keys);
+    while remaining > 0 && std::time::Instant::now() < reclaim_deadline {
+        std::thread::sleep(std::time::Duration::from_millis(10));
+        remaining = pinreg_entries(&pinned_keys);
+    }
     assert_eq!(
-        pinreg_entries(&pinned_keys),
-        0,
-        "follower dropped-table keys survive with no live holder"
+        remaining, 0,
+        "follower dropped-table keys survive with no live holder \
+         (still {remaining} after a 30s reclaim poll, N={sum_before})"
     );
     println!("pinreg_follower_apply_drop_reclaims_keys N={sum_before} ok");
     let _ = fs::remove_dir_all(&leader_root);
@@ -863,6 +885,7 @@ fn snapshot_clone_gets_fresh_overlay_caches() {
         patch_count: 0,
         file_len: 0,
         crc32c: 0,
+        seq: 0,
     };
     let state = Arc::new(UpdatedState::from_validated(&pointer, Vec::new()));
     part.set_updated_state(Some(state));

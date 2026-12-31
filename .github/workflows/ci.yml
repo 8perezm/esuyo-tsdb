@@ -19,7 +19,10 @@ name: CI
 on:
   push:
     branches: [main]
+    # A change to the website alone runs only the Website workflow.
+    paths-ignore: ['docs/**']
   pull_request:
+    paths-ignore: ['docs/**']
   workflow_dispatch:
   # Called by release.yml so a red audit/engine-check/psycopg blocks
   # the release job there. The bench workflow is not called from
