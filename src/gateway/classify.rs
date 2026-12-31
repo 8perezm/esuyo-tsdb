@@ -177,40 +177,135 @@ fn contains_word(haystack_lower: &str, word: &str) -> bool {
         .any(|w| w == word)
 }
 
-/// Whether the statement calls a sequence function. `nextval` and
-/// `setval` allocate/set durable sequence state on the leader and are
-/// WAL-logged with the statement (design §10.6/§18); a replica must
-/// never see them (it would refuse with `25006`, or hand out a value
-/// the leader never allocated). `currval` reads session-local
-/// allocator state held by the backend that called `nextval`, so a
-/// read spread onto another backend would report "currval undefined".
-/// Routing all three to the leader keeps them on the session's pooled
-/// leader connection.
+/// Functions whose execution mutates durable, session or backend
+/// state even when spelled inside a read-shaped statement, so a
+/// replica must never serve them:
 ///
-/// Deliberately conservative: a false positive only sends a statement
-/// to the leader, while a false negative would misroute a write.
-fn mentions_sequence_fn(sql: &str) -> bool {
-    let lower = sql.to_ascii_lowercase();
-    for name in ["nextval", "setval", "currval"] {
-        let mut from = 0usize;
-        while let Some(pos) = lower[from..].find(name) {
-            let start = from + pos;
-            let end = start + name.len();
-            let before_ok = if start == 0 {
-                true
-            } else {
-                let prev = lower.as_bytes()[start - 1];
-                !prev.is_ascii_alphanumeric() && prev != b'_'
-            };
-            let after_ok = lower[end..]
-                .chars()
-                .next()
-                .is_none_or(|c| !c.is_ascii_alphanumeric() && c != '_');
-            if before_ok && after_ok {
+/// - `nextval`/`setval` allocate/set durable sequence state on the
+///   leader and are WAL-logged with the statement (design
+///   §10.6/§18); a replica would refuse them (`25006`) or hand out
+///   a value the leader never allocated.
+/// - `currval`/`lastval` read session-local allocator state held by
+///   the backend that called `nextval`, so a read spread onto
+///   another backend would report them undefined.
+/// - `pg_notify` publishes to the serving node's own notification
+///   hub: on a replica the call succeeds but leader listeners never
+///   receive the notification (#680).
+/// - `set_config` changes session GUC state on the serving backend;
+///   the gateway replay covers only the whole-statement literal
+///   form, so other spellings must run where the session continues.
+/// - `pg_cancel_backend`/`pg_terminate_backend` signal a backend of
+///   the serving node; the pid a client holds refers to the leader.
+/// - `esuyo_promote`/`esuyo_demote`/`esuyo_compact`/`esuyo_admin`
+///   are node-admin operations (already leader-bound in the SELECT
+///   arm; listed here so the other read shapes agree).
+///
+/// Purely observational volatile functions (`random`, `now`,
+/// `gen_random_uuid`, `pg_sleep`, `pg_backend_pid`, …) are not
+/// listed: they change nothing outside the statement and stay
+/// replica-eligible. User-defined functions are not listed either —
+/// the gateway cannot see their bodies — which is the same blind
+/// spot the sequence-function scan always had.
+const LEADER_BOUND_READ_FNS: &[&str] = &[
+    "nextval",
+    "setval",
+    "currval",
+    "lastval",
+    "pg_notify",
+    "set_config",
+    "pg_cancel_backend",
+    "pg_terminate_backend",
+    "esuyo_promote",
+    "esuyo_demote",
+    "esuyo_compact",
+    "esuyo_admin",
+];
+
+fn word_eq_ci(word: &[u8], name: &str) -> bool {
+    word.len() == name.len()
+        && word
+            .iter()
+            .zip(name.as_bytes())
+            .all(|(a, b)| a.eq_ignore_ascii_case(b))
+}
+
+/// Whether a read-shaped statement carries a side effect or a row
+/// lock that only the leader may perform: a call to a
+/// [`LEADER_BOUND_READ_FNS`] function in any position (select list,
+/// WHERE, CASE, FROM, subquery, CTE body, …), or a locking clause
+/// (`FOR UPDATE` / `FOR SHARE` / `FOR NO KEY UPDATE` /
+/// `FOR KEY SHARE`, with optional `OF … NOWAIT|SKIP LOCKED` tail),
+/// whose locks must be taken on the leader that owns the rows.
+///
+/// One allocation-free pass over the word tokens of the statement
+/// outside comments. Tokens inside string literals count too, so a
+/// string containing `pg_notify` routes to the leader: deliberately
+/// conservative — a false positive only sends a statement to the
+/// leader, while a false negative would misroute a side effect
+/// (the same trade the sequence-function scan made).
+fn mentions_side_effecting_read(sql: &str) -> bool {
+    let b = sql.as_bytes();
+    let is_word = |c: u8| c.is_ascii_alphanumeric() || c == b'_';
+    let mut prev: Option<(usize, usize)> = None;
+    let mut i = 0usize;
+    while i < b.len() {
+        // Comments are not executed, so their contents are not
+        // tokens: `FOR /*x*/ UPDATE` is a locking clause and
+        // `/* pg_notify */` calls nothing. Skip both comment forms
+        // (block comments nest, as in PostgreSQL).
+        if b[i] == b'-' && b.get(i + 1) == Some(&b'-') {
+            while i < b.len() && b[i] != b'\n' {
+                i += 1;
+            }
+            continue;
+        }
+        if b[i] == b'/' && b.get(i + 1) == Some(&b'*') {
+            let mut depth = 0usize;
+            while i < b.len() {
+                if b[i] == b'/' && b.get(i + 1) == Some(&b'*') {
+                    depth += 1;
+                    i += 2;
+                } else if b[i] == b'*' && b.get(i + 1) == Some(&b'/') {
+                    depth -= 1;
+                    i += 2;
+                    if depth == 0 {
+                        break;
+                    }
+                } else {
+                    i += 1;
+                }
+            }
+            continue;
+        }
+        if !is_word(b[i]) {
+            i += 1;
+            continue;
+        }
+        let start = i;
+        while i < b.len() && is_word(b[i]) {
+            i += 1;
+        }
+        let word = &b[start..i];
+        if LEADER_BOUND_READ_FNS
+            .iter()
+            .any(|name| word_eq_ci(word, name))
+        {
+            return true;
+        }
+        // Locking clause: FOR directly followed by the locking
+        // strength (`FOR NO KEY UPDATE` and `FOR KEY SHARE` are
+        // caught at their `NO`/`KEY` token the same way).
+        if let Some((ps, pe)) = prev {
+            if word_eq_ci(&b[ps..pe], "for")
+                && (word_eq_ci(word, "update")
+                    || word_eq_ci(word, "share")
+                    || word_eq_ci(word, "no")
+                    || word_eq_ci(word, "key"))
+            {
                 return true;
             }
-            from = end;
         }
+        prev = Some((start, i));
     }
     false
 }
@@ -382,7 +477,7 @@ pub fn classify_one(sql: &str) -> Class {
         | "NOTIFY" | "CHECKPOINT" | "BACKUP" => Class::Write,
         _ => Class::Write,
     };
-    if class.is_read() && mentions_sequence_fn(s) {
+    if class.is_read() && mentions_side_effecting_read(s) {
         Class::Write
     } else {
         class
@@ -805,9 +900,11 @@ mod tests {
             Class::Write
         );
         assert_eq!(classify_one("SELECT 1 + nextval('s') AS n"), Class::Write);
-        // currval reads session-local allocator state, so it must stay
-        // on the same (leader) backend that served the nextval.
+        // currval/lastval read session-local allocator state, so they
+        // must stay on the same (leader) backend that served the
+        // nextval.
         assert_eq!(classify_one("SELECT currval('t_id_seq')"), Class::Write);
+        assert_eq!(classify_one("SELECT lastval()"), Class::Write);
         // A name that merely ends in "nextval" is not a call site...
         assert_eq!(classify_one("SELECT my_nextval FROM t"), Class::Read);
         // ...but a false positive only costs a leader round trip.
@@ -817,9 +914,89 @@ mod tests {
             Class::Write
         );
         // No panic on empty input or a call site at offset zero.
-        assert!(!mentions_sequence_fn(""));
-        assert!(mentions_sequence_fn("nextval('s')"));
-        assert!(mentions_sequence_fn("SELECT \"nextval\" FROM t"));
+        assert!(!mentions_side_effecting_read(""));
+        assert!(mentions_side_effecting_read("nextval('s')"));
+        assert!(mentions_side_effecting_read("SELECT \"nextval\" FROM t"));
+    }
+
+    #[test]
+    fn pg_notify_and_other_side_effecting_fns_are_writes_in_any_position() {
+        // #680: pg_notify publishes to the serving node's hub, so on
+        // a replica the notification is silently lost. Every
+        // position a client can spell it in is leader-bound.
+        for sql in [
+            "SELECT pg_notify('c', 'm')",
+            "select PG_NOTIFY('c', 'm')",
+            "SELECT pg_catalog.pg_notify('c', 'm')",
+            "SELECT pg_notify('c', sym) FROM t",
+            "SELECT * FROM t WHERE pg_notify('c', 'm') = ''",
+            "SELECT CASE WHEN sym = 'A' THEN pg_notify('c', 'm') END FROM t",
+            "SELECT * FROM (SELECT pg_notify('c', 'm') AS n) s",
+            "WITH x AS (SELECT pg_notify('c', 'm') AS n) SELECT * FROM x",
+            "SELECT * FROM pg_notify('c', 'm')",
+            "VALUES (pg_notify('c', 'm'))",
+            "SELECT 1 + length(pg_notify('c', 'm'))",
+            "COPY (SELECT pg_notify('c', sym) FROM t) TO STDOUT",
+            "EXPLAIN ANALYZE SELECT pg_notify('c', 'm')",
+            "SELECT set_config('a.b', '1', false)",
+            "SELECT set_config('a.b', 'x' || '1', false), 2",
+            "SELECT pg_catalog.set_config('a.b', '1', true)",
+            "SELECT pg_cancel_backend(1234)",
+            "SELECT pg_terminate_backend(1234)",
+            "WITH x AS (SELECT 1) SELECT esuyo_promote() FROM x",
+        ] {
+            assert_eq!(classify_one(sql), Class::Write, "sql={sql}");
+        }
+        // Multi-statement batch: the side effect in any piece binds
+        // the whole batch (and a write is never a retryable read, so
+        // a notification cannot be published twice by a retry).
+        assert_eq!(
+            classify_query("SELECT 1; SELECT pg_notify('c', 'm')"),
+            Class::Write
+        );
+        assert!(!classify_one("SELECT pg_notify('c', 'm')").is_retryable_read());
+        // Conservative by design, as with 'nextval' above: the name
+        // inside a string literal also routes to the leader.
+        assert_eq!(classify_one("SELECT 'pg_notify'"), Class::Write);
+    }
+
+    #[test]
+    fn locking_clauses_and_ordinary_reads_classify() {
+        // SELECT ... FOR UPDATE/SHARE take row locks on the serving
+        // node; only the leader's locks exclude the leader's other
+        // writers, so every locking-clause spelling is leader-bound.
+        for sql in [
+            "SELECT * FROM t FOR UPDATE",
+            "SELECT * FROM t FOR SHARE",
+            "SELECT * FROM t FOR NO KEY UPDATE",
+            "SELECT * FROM t FOR KEY SHARE",
+            "SELECT * FROM t FOR UPDATE OF t NOWAIT",
+            "SELECT * FROM t FOR SHARE OF t SKIP LOCKED",
+            "select * from t for update nowait",
+            "SELECT * FROM t /*x*/ FOR /*x*/ UPDATE",
+            "WITH x AS (SELECT * FROM t) SELECT * FROM x FOR UPDATE",
+            "SELECT pg_notify('c', 'm') FROM t FOR UPDATE",
+        ] {
+            assert_eq!(classify_one(sql), Class::Write, "sql={sql}");
+        }
+        // Ordinary reads stay reads: no side-effecting token, no
+        // leader round trip. Volatile-but-observational functions
+        // included — they mutate nothing outside the statement.
+        for sql in [
+            "SELECT * FROM t WHERE sym = 'A'",
+            "SELECT random(), now(), gen_random_uuid()",
+            "SELECT pg_backend_pid(), pg_listening_channels()",
+            "SELECT count(*) FROM t GROUP BY sym ORDER BY 1",
+            "SELECT format('%s', 'x') FROM t",
+            "SELECT my_pg_notify_col, scheduled_update FROM t",
+            "SELECT for_update FROM t WHERE key_no = 1",
+            "WITH x AS (SELECT 1) SELECT * FROM x",
+            "SELECT * FROM t WHERE note = 'updated weekly'",
+            "SELECT 1 /* pg_notify('c', 'm') */",
+            "SELECT * FROM t -- FOR UPDATE\nWHERE sym = 'A'",
+        ] {
+            assert_eq!(classify_one(sql), Class::Read, "sql={sql}");
+        }
     }
 
     #[test]

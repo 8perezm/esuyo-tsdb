@@ -4961,3 +4961,188 @@ async fn gateway_greeting_is_superuser_param() {
     gw.shutdown().await;
     cluster.proxy.shutdown().await;
 }
+
+/// #680: side-effecting reads must be leader-bound through the
+/// gateway. `SELECT pg_notify(...)` classified as a plain read was
+/// spread onto a replica, whose hub publishes only to that node's
+/// own listeners: the call returned success and the notification
+/// was silently lost. The listener here sits directly on the
+/// leader, so a replica-published notification never reaches it.
+#[tokio::test(flavor = "multi_thread")]
+async fn side_effecting_reads_are_leader_bound_through_gateway() {
+    let cluster = Cluster3::start().await;
+    let gw = start(gw_config(&cluster, AuthMode::Trust, None, 1000))
+        .await
+        .expect("gateway");
+    let addr = gw.local_addr();
+
+    async fn next_notification(raw: &mut RawClient, timeout: Duration) -> Option<(String, String)> {
+        let deadline = std::time::Instant::now() + timeout;
+        loop {
+            let remain = deadline.checked_duration_since(std::time::Instant::now())?;
+            let (tag, payload) = tokio::time::timeout(remain, read_one(&mut raw.read))
+                .await
+                .ok()??;
+            if tag != b'A' {
+                continue;
+            }
+            let mut pos = 4usize; // backend pid
+            let take_cstr = |p: &mut usize| -> String {
+                let start = *p;
+                while *p < payload.len() && payload[*p] != 0 {
+                    *p += 1;
+                }
+                let s = String::from_utf8_lossy(&payload[start..*p]).into_owned();
+                *p += 1;
+                s
+            };
+            let channel = take_cstr(&mut pos);
+            let message = take_cstr(&mut pos);
+            return Some((channel, message));
+        }
+    }
+
+    // Listener directly on the leader (bypasses the gateway).
+    let mut listener = RawClient::connect(cluster.leader.pg_addr).await;
+    let msgs = listener.roundtrip(&[query_frame("LISTEN gw680chan")]).await;
+    assert!(error_code(&msgs).is_none(), "listen: {msgs:?}");
+
+    let mut examined = 0usize;
+
+    // Control: a direct-to-leader pg_notify reaches the listener.
+    // (Proves the harness itself can receive before blaming routing.)
+    let mut direct = RawClient::connect(cluster.leader.pg_addr).await;
+    let msgs = direct
+        .roundtrip(&[query_frame("SELECT pg_notify('gw680chan', 'direct680')")])
+        .await;
+    assert!(error_code(&msgs).is_none(), "direct pg_notify: {msgs:?}");
+    examined += 1;
+    assert_eq!(
+        next_notification(&mut listener, Duration::from_secs(5)).await,
+        Some(("gw680chan".to_string(), "direct680".to_string())),
+        "control case {examined}: direct leader pg_notify must be delivered"
+    );
+
+    // Sender through the gateway under eventual consistency: any
+    // read-classified batch may land on a replica.
+    let mut sender = RawClient::connect(addr).await;
+    let msgs = sender
+        .roundtrip(&[query_frame(
+            "CREATE TABLE ev680 (ts TIMESTAMP, id SERIAL, note TEXT); \
+             INSERT INTO ev680 VALUES ('2026-12-11 10:00:00', DEFAULT, 'a'), \
+             ('2026-12-11 10:00:01', DEFAULT, 'b')",
+        )])
+        .await;
+    assert!(error_code(&msgs).is_none(), "setup: {msgs:?}");
+    cluster
+        .wait_caught_up(cluster.leader.state.applied_seq())
+        .await;
+    raw_set_consistency(&mut sender, "eventual").await;
+
+    // Case 1 (#680 itself): scalar pg_notify in a simple Query.
+    let msgs = sender
+        .roundtrip(&[query_frame("SELECT pg_notify('gw680chan', 'simple680')")])
+        .await;
+    assert!(error_code(&msgs).is_none(), "simple pg_notify: {msgs:?}");
+    examined += 1;
+    assert_eq!(
+        next_notification(&mut listener, Duration::from_secs(5)).await,
+        Some(("gw680chan".to_string(), "simple680".to_string())),
+        "case {examined}: pg_notify through the gateway must reach leader listeners"
+    );
+
+    // Case 2: pg_notify in per-row position over a table scan.
+    let msgs = sender
+        .roundtrip(&[query_frame(
+            "SELECT pg_notify('gw680chan', note) FROM ev680 ORDER BY id",
+        )])
+        .await;
+    assert!(error_code(&msgs).is_none(), "per-row pg_notify: {msgs:?}");
+    examined += 1;
+    let mut got = Vec::new();
+    for _ in 0..2 {
+        let n = next_notification(&mut listener, Duration::from_secs(5))
+            .await
+            .unwrap_or_else(|| panic!("case {examined}: per-row pg_notify lost"));
+        assert_eq!(n.0, "gw680chan", "case {examined}");
+        got.push(n.1);
+    }
+    assert_eq!(got, ["a".to_string(), "b".to_string()], "case {examined}");
+
+    // Case 3: pg_notify via the extended protocol (Parse/Bind/Execute).
+    raw_parse_ok(
+        &mut sender,
+        "n680",
+        "SELECT pg_notify('gw680chan', 'ext680')",
+    )
+    .await;
+    let msgs = sender
+        .roundtrip(&[
+            bind_frame("", "n680", &[], &[], &[]),
+            execute_frame("", 0),
+            sync_frame(),
+        ])
+        .await;
+    assert!(error_code(&msgs).is_none(), "extended pg_notify: {msgs:?}");
+    examined += 1;
+    assert_eq!(
+        next_notification(&mut listener, Duration::from_secs(5)).await,
+        Some(("gw680chan".to_string(), "ext680".to_string())),
+        "case {examined}: extended-protocol pg_notify must reach leader listeners"
+    );
+
+    // Case 4: lastval() reads session allocator state, like currval:
+    // it must stay on the leader backend that served nextval.
+    let msgs = sender
+        .roundtrip(&[query_frame("SELECT nextval('ev680_id_seq')")])
+        .await;
+    assert!(error_code(&msgs).is_none(), "nextval: {msgs:?}");
+    let taken = data_rows(&msgs)[0][0].clone();
+    let msgs = sender.roundtrip(&[query_frame("SELECT lastval()")]).await;
+    examined += 1;
+    assert!(
+        error_code(&msgs).is_none(),
+        "case {examined}: lastval must not be spread to a replica backend: {msgs:?}"
+    );
+    assert_eq!(
+        data_rows(&msgs)[0][0],
+        taken,
+        "case {examined}: lastval must equal the nextval just taken"
+    );
+
+    // Case 5: a non-literal set_config is session state the gateway
+    // cannot replay; executed on the leader it is visible to a later
+    // leader read on this client.
+    let msgs = sender
+        .roundtrip(&[query_frame(
+            "SELECT set_config('gw680.g', 'v' || '1', false)",
+        )])
+        .await;
+    assert!(error_code(&msgs).is_none(), "set_config: {msgs:?}");
+    raw_set_consistency(&mut sender, "leader").await;
+    let msgs = sender
+        .roundtrip(&[query_frame("SELECT current_setting('gw680.g', true)")])
+        .await;
+    assert!(error_code(&msgs).is_none(), "current_setting: {msgs:?}");
+    examined += 1;
+    assert_eq!(
+        data_rows(&msgs)[0][0].as_deref(),
+        Some("v1"),
+        "case {examined}: set_config must land on the leader session"
+    );
+
+    // Sanity: an ordinary read still runs (and is not turned into
+    // anything exotic) under eventual consistency.
+    raw_set_consistency(&mut sender, "eventual").await;
+    let msgs = sender
+        .roundtrip(&[query_frame("SELECT count(*) FROM ev680")])
+        .await;
+    assert!(error_code(&msgs).is_none(), "ordinary read: {msgs:?}");
+    assert_eq!(data_rows(&msgs)[0][0].as_deref(), Some("2"));
+
+    // 1 control (direct leader) + 5 gateway-routed cases.
+    assert_eq!(examined, 6, "examined N={examined} cases");
+
+    gw.shutdown().await;
+    cluster.proxy.shutdown().await;
+}
