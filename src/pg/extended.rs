@@ -332,32 +332,36 @@ where
         Outcome::Done(rows) => (rows, None),
         Outcome::Failed(rows, info) => (rows, Some(info)),
     };
-    // #688 F3: executes before the failing one committed as their
-    // own autocommit statements and their CommandCompletes are
-    // sent below. A retry-safe code (57014/40001/25006/…) on the
-    // failing execute must not invite resending the batch: report
-    // 40003 naming the committed count. Hard errors keep their
-    // code. Applies to the sequential fallback too.
-    let error_info = error_info.map(|info| {
-        if !committed_rows.is_empty()
-            && matches!(
-                info.code.as_str(),
-                "40001" | "25006" | "40P01" | "55P03" | "57014" | "57P03" | "53300"
-            )
-        {
-            err_info(
-                "40003",
-                format!(
-                    "{}; {} execute(s) committed before the failure — check \
-                     whether the write applied before retrying",
-                    info.message,
-                    committed_rows.len()
-                ),
-            )
-        } else {
-            info
-        }
-    });
+    // #688 F3, round 3: executes before the failing one committed
+    // as their own autocommit statements and their
+    // CommandCompletes are sent below. A retry-safe code
+    // (57014/40001/25006/…) on the failing execute must not invite
+    // resending the request: report 40003 naming the committed
+    // count. Hard errors keep their code. Applies to the
+    // sequential fallback too.
+    //
+    // Round 3 (gateway finding R2-F1): the count is per Sync
+    // cycle, not per flush. One client request reaches this flush
+    // in several pieces whenever the client (or the gateway
+    // forwarding for it) sends Flush — or a large pipeline split
+    // over reads — between executes: an earlier flush of the same
+    // cycle already committed executes (and sent their
+    // CommandCompletes), so a later flush that commits nothing of
+    // its own still may not answer retry-safe. The cycle counter
+    // is bumped here for autocommit commits only (inside an
+    // explicit block the sequential fallback stages; an error
+    // aborts the block whole, so nothing committed yet) and is
+    // reset at Sync / simple Query.
+    // Round 4: lock-free counter, bumped once per flush (batch
+    // level); transaction shape from the client status byte the
+    // wire layer already maintains (no engine call, no session lock).
+    let counter = cycle_committed_counter(client);
+    let cycle_before = counter.load(std::sync::atomic::Ordering::Relaxed);
+    if client.transaction_status() == TransactionStatus::Idle && !committed_rows.is_empty() {
+        counter.fetch_add(committed_rows.len(), std::sync::atomic::Ordering::Relaxed);
+    }
+    let error_info = error_info
+        .map(|info| rewrite_retry_safe(&info, cycle_before + committed_rows.len()).unwrap_or(info));
     let committed_sets = committed_rows.len();
 
     for (i, rows_affected) in committed_rows.iter().enumerate() {
@@ -1070,6 +1074,11 @@ impl ExtendedQueryHandler for Backend {
                             return Ok(());
                         }
                         lock_session(&session).deferred_binds_credit = 0;
+                        // #688 round 3: the flush above may have
+                        // committed executes of this same cycle.
+                        let committed = cycle_committed_counter(client)
+                            .load(std::sync::atomic::Ordering::Relaxed);
+                        let info = rewrite_retry_safe(&info, committed).unwrap_or(info);
                         let _ = client
                             .send(PgWireBackendMessage::ErrorResponse(info.into()))
                             .await;
@@ -1527,6 +1536,9 @@ impl ExtendedQueryHandler for Backend {
         // or an earlier cycle destroys the unnamed portal (and
         // its unnamed statement when bound from it) here.
         apply_deferred_plan_removal(client, &session_state(client, &self.inner.engine));
+        // #688 rounds 3/4: Sync ends the cycle the counter belongs
+        // to (Flush does not).
+        cycle_committed_counter(client).store(0, std::sync::atomic::Ordering::Relaxed);
         let (sid, has_portals) = {
             let session = session_state(client, &self.inner.engine);
             let mut g = lock_session(&session);
@@ -1599,6 +1611,9 @@ impl ExtendedQueryHandler for Backend {
                 mark_extended_error(client, &self.inner);
                 // #596 pipeline semantics (below).
                 lock_session(&session).skip_until_sync = true;
+                let committed =
+                    cycle_committed_counter(client).load(std::sync::atomic::Ordering::Relaxed);
+                let info = rewrite_retry_safe(&info, committed).unwrap_or(info);
                 return Ok(Response::Error(Box::new(info)));
             }
         };
@@ -1610,7 +1625,28 @@ impl ExtendedQueryHandler for Backend {
         // the error path below destroys only a portal whose own
         // execution actually failed.
         let rejected_aborted = client.transaction_status() == TransactionStatus::Error;
-        let resp = handle_sql(
+        // #688 rounds 3/4 per-cycle accounting (see
+        // `flush_deferred`): count a success only when it actually
+        // committed — an autocommit write execute (wire status
+        // Idle before execution), or a COMMIT/END (plain
+        // TransactionEnd, or AND CHAIN TransactionStart) that
+        // published writes staged earlier in the block. Round 4
+        // (speed): no session lock and no `classify()` for ordinary
+        // executes — the wire status byte says whether a block is
+        // open, the first-word scans are allocation-free, and the
+        // counter is a lock-free atomic fetched once per execute
+        // alongside `session_state`. `wrote_in_tx` (cleared inside
+        // COMMIT's own handling, hence read before) is consulted
+        // only for COMMIT/END-headed statements.
+        let tx_idle_before = client.transaction_status() == TransactionStatus::Idle;
+        let is_commit_end = first_word_is_commit_end(&parsed.sql);
+        let counter = cycle_committed_counter(client);
+        let wrote_before = if is_commit_end {
+            lock_session(&session).wrote_in_tx
+        } else {
+            false
+        };
+        let mut resp = handle_sql(
             &self.inner,
             client,
             &parsed.sql,
@@ -1618,6 +1654,32 @@ impl ExtendedQueryHandler for Backend {
             Some(&portal.result_column_format),
         )
         .await;
+        match &mut resp {
+            Response::Error(info) => {
+                let committed = counter.load(std::sync::atomic::Ordering::Relaxed);
+                if let Some(rewritten) = rewrite_retry_safe(info, committed) {
+                    **info = rewritten;
+                }
+            }
+            Response::Execution(_) | Response::Query(_) => {
+                if tx_idle_before && first_word_is_write_head(&parsed.sql) {
+                    counter.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                }
+            }
+            // Plain COMMIT/END ends the block (TransactionEnd);
+            // COMMIT/END AND CHAIN publishes and opens the next
+            // block (TransactionStart, #596) — both publish the
+            // staged writes (round 4, A1/A2). ROLLBACK AND CHAIN
+            // also returns TransactionStart but is headed by
+            // ROLLBACK (guard excludes it; its staged writes were
+            // never counted).
+            Response::TransactionEnd(_) | Response::TransactionStart(_)
+                if is_commit_end && wrote_before =>
+            {
+                counter.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            }
+            _ => {}
+        }
         // #596: PostgreSQL consumes silently every extended
         // message after an error until Sync. The deferred-batch
         // paths already set this; an ordinary Execute error must

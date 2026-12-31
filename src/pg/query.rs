@@ -1880,6 +1880,10 @@ impl SimpleQueryHandler for Backend {
         // A simple Query is a sync point: pending deferred extended
         // executes (if a client interleaved them) flush first.
         flush_deferred(&self.inner, client).await?;
+        // #688 rounds 3/4: a simple Query is its own request; the
+        // extended cycle the flush above belonged to ends here
+        // (the string's own accounting is local, below).
+        cycle_committed_counter(client).store(0, std::sync::atomic::Ordering::Relaxed);
         {
             let session = session_state(client, &self.inner.engine);
             let mut g = lock_session(&session);
@@ -1996,6 +2000,19 @@ impl SimpleQueryHandler for Backend {
             }
         }
         let mut responses = Vec::new();
+        // #688 round 3 (simple protocol): committed writes of this
+        // string, counted only when a segment actually publishes —
+        // a single statement autocommits at once; an implicit
+        // segment publishes at its end / a Boundary / an
+        // over-limit flush / a COMMIT piece; an explicit block at
+        // COMMIT. Writes in a segment that rolls back never count.
+        // A retry-safe error later in the string is rewritten to
+        // 40003 (post-loop) when this is non-zero.
+        let mut committed_in_request: usize = 0;
+        let mut segment_writes: usize = 0;
+        // Round 4 (speed): first-word scan instead of a full
+        // `classify()` per piece on the success path.
+        let piece_is_write = |piece: &str| first_word_is_write_head(piece);
         for piece in &pieces {
             clear_aborted_for_rollback_to(client, piece);
             if !multi {
@@ -2043,9 +2060,19 @@ impl SimpleQueryHandler for Backend {
                     let chained_start = matches!(resp, Response::TransactionStart(_));
                     responses.push(resp);
                     if chained_start {
+                        // Round 4 (A1): COMMIT/END AND CHAIN publishes
+                        // the segment exactly like a plain COMMIT,
+                        // then opens the next block — the staged
+                        // writes are committed-in-request from here.
+                        committed_in_request += segment_writes;
+                        segment_writes = 0;
                         seg = SimpleSeg::Explicit;
                     } else if was_implicit {
                         seg = SimpleSeg::None;
+                        if !is_error {
+                            committed_in_request += segment_writes;
+                            segment_writes = 0;
+                        }
                         if is_error {
                             // The failed publish already discarded the
                             // staged rows and ended the block; restore
@@ -2057,6 +2084,10 @@ impl SimpleQueryHandler for Backend {
                         }
                     } else if seg == SimpleSeg::Explicit {
                         seg = SimpleSeg::None;
+                        if !is_error {
+                            committed_in_request += segment_writes;
+                            segment_writes = 0;
+                        }
                     }
                     if is_error {
                         break;
@@ -2075,6 +2106,10 @@ impl SimpleQueryHandler for Backend {
                     } else {
                         SimpleSeg::None
                     };
+                    if !is_error {
+                        // The rolled-back segment's writes never landed.
+                        segment_writes = 0;
+                    }
                     if is_error {
                         break;
                     }
@@ -2111,6 +2146,8 @@ impl SimpleQueryHandler for Backend {
                             responses.push(Response::Error(Box::new(info)));
                             break;
                         }
+                        committed_in_request += segment_writes;
+                        segment_writes = 0;
                     }
                     // Explicit segments keep today's behaviour (the
                     // engine publish-firsts inside the block); no
@@ -2120,6 +2157,13 @@ impl SimpleQueryHandler for Backend {
                     responses.push(resp);
                     if is_error {
                         break;
+                    }
+                    if piece_is_write(piece) {
+                        if seg == SimpleSeg::Explicit {
+                            segment_writes += 1;
+                        } else {
+                            committed_in_request += 1;
+                        }
                     }
                 }
                 SimplePieceKind::Vacuum => {
@@ -2131,6 +2175,9 @@ impl SimpleQueryHandler for Backend {
                         responses.push(resp);
                         if is_error {
                             break;
+                        }
+                        if piece_is_write(piece) {
+                            segment_writes += 1;
                         }
                     } else {
                         // PostgreSQL: VACUUM cannot run inside a
@@ -2178,6 +2225,8 @@ impl SimpleQueryHandler for Backend {
                         seg = SimpleSeg::None;
                         match implicit_tx_commit(&self.inner, &session, client).await {
                             Ok(()) => {
+                                committed_in_request += segment_writes;
+                                segment_writes = 0;
                                 implicit_tx_begin(&self.inner, &session);
                                 seg = SimpleSeg::Implicit;
                                 resp = handle_sql(&self.inner, client, piece, None, None).await;
@@ -2194,10 +2243,14 @@ impl SimpleQueryHandler for Backend {
                         if seg == SimpleSeg::Implicit {
                             implicit_tx_rollback(&self.inner, &session, client).await;
                             seg = SimpleSeg::None;
+                            // segment_writes dies with the loop's break.
                         }
                         // An explicit segment stays open and aborted
                         // for the client's COMMIT/ROLLBACK, as today.
                         break;
+                    }
+                    if piece_is_write(piece) {
+                        segment_writes += 1;
                     }
                 }
             }
@@ -2209,6 +2262,22 @@ impl SimpleQueryHandler for Backend {
             // exactly like a failed COMMIT piece.
             if let Err(info) = implicit_tx_commit(&self.inner, &session, client).await {
                 responses.push(Response::Error(Box::new(info)));
+            }
+        }
+        // #688 round 3: the string's error must not invite resending
+        // the string when an earlier segment already published.
+        // (The loop breaks on the first error and the end-of-string
+        // commit error is last, so `committed_in_request` is exactly
+        // the count published before that error; a failed segment
+        // publish itself adds nothing.)
+        if committed_in_request > 0 {
+            for resp in &mut responses {
+                if let Response::Error(info) = resp {
+                    if let Some(rewritten) = rewrite_retry_safe(info, committed_in_request) {
+                        **info = rewritten;
+                    }
+                    break;
+                }
             }
         }
         if responses.is_empty() {

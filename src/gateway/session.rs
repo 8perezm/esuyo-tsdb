@@ -598,6 +598,23 @@ struct Session {
     /// configured gateway user on the pre-roles path). Applied to
     /// every backend connection via SET SESSION AUTHORIZATION.
     auth_user: Option<String>,
+    /// #688 rounds 3/4: executes relayed (any CommandComplete) in
+    /// the current client Sync cycle (a Flush piece does not end
+    /// the cycle; a Sync-terminated or simple Query batch does —
+    /// reset in `run`). Round 4 direction: when one backend
+    /// served the whole cycle, the *server's* counter already
+    /// decides relayed errors, so the gateway relays backend
+    /// ErrorResponses unchanged and does not infer transaction
+    /// state from command tags (B3: a rolled-back staged INSERT
+    /// must not become a false 40003). This counter + `cycle_node`
+    /// therefore gate only (a) errors the gateway itself generates
+    /// (`respond_error`: saying 40003 too often is acceptable,
+    /// saying retry-safe wrongly is not) and (b) relayed errors
+    /// after the cycle changed backend (`cycle_crossed`), where
+    /// the new backend's session never saw the earlier pieces.
+    cycle_executed: usize,
+    cycle_node: Option<usize>,
+    cycle_crossed: bool,
     /// True when `auth_user` holds no write privilege anywhere:
     /// write-classified batches are refused locally (42501) before
     /// routing; the backend enforces per-table regardless.
@@ -1688,6 +1705,9 @@ pub async fn handle_connection(
         pid,
         spread_counter: 0x2545_F491_4F6C_DD1D,
         attempt_saw_error: false,
+        cycle_executed: 0,
+        cycle_node: None,
+        cycle_crossed: false,
         awaiting_sync: None,
         pending_sync_virtual: false,
         auth_user,
@@ -2904,6 +2924,41 @@ enum AttemptOutcome {
     ClientGone,
 }
 
+/// #688 rounds 3/4: codes the gateway must not *generate*, nor
+/// relay after the cycle changed backend, once an execute of the
+/// same client Sync cycle already completed. Mirrors the
+/// server's retry-safe set, plus `08006` (check-first already,
+/// but 40003 names the outcome-unknown shape for the cycle).
+/// Relayed backend errors on a single-backend cycle pass through
+/// unchanged — the server's own counter decides those (round 4,
+/// B3).
+fn gw_retry_safe_sqlstate(code: &str) -> bool {
+    matches!(
+        code,
+        "40001" | "25006" | "40P01" | "55P03" | "53300" | "57014" | "57P03" | "08006"
+    )
+}
+
+/// Rewrite the SQLSTATE (`'C'` field) of an ErrorResponse payload
+/// in place; all codes here are five bytes, so framing is unchanged.
+fn patch_error_sqlstate(payload: &mut [u8], code: &str) -> bool {
+    let mut pos = 0usize;
+    while pos < payload.len() && payload[pos] != 0 {
+        let field = payload[pos];
+        pos += 1;
+        let start = pos;
+        while pos < payload.len() && payload[pos] != 0 {
+            pos += 1;
+        }
+        if field == b'C' && pos - start == code.len() {
+            payload[start..pos].copy_from_slice(code.as_bytes());
+            return true;
+        }
+        pos += 1; // NUL terminator
+    }
+    false
+}
+
 impl Session {
     /// Ensure every statement this batch references without parsing
     /// it (Bind targets and Describe-statement targets) exists on
@@ -3268,6 +3323,20 @@ impl Session {
         // statement may have committed: the batch must never be
         // suppressed and resent whole on another leader.
         let mut saw_executed = false;
+        // #688 rounds 3/4: CommandCompletes of this attempt (any
+        // tag — round 4 no longer infers writes from tags; the
+        // session cycle counter is bumped with them when the relay
+        // ends, below, and gates only gateway-generated errors and
+        // crossed-backend relays).
+        let mut attempt_completes = 0usize;
+        // Cycle backend tracking: a change of backend mid-cycle
+        // means the new backend's session counter never saw the
+        // earlier pieces, so its retry-safe errors must be
+        // rewritten here (round 4, B3 direction).
+        if self.cycle_node.is_some() && self.cycle_node != Some(node) && self.cycle_executed > 0 {
+            self.cycle_crossed = true;
+        }
+        self.cycle_node = Some(node);
         let mut outcome = AttemptOutcome::Success;
         if conn.write_raw(&raw).await.is_err() {
             // Batch bytes may be partially in the kernel/backend:
@@ -3328,7 +3397,7 @@ impl Session {
                     conn.read_message().await
                 };
                 match next {
-                    Ok(Some((tag, payload))) => {
+                    Ok(Some((tag, mut payload))) => {
                         match tag {
                             b'S' => {
                                 if let Some((k, v)) = parse_parameter_status(&payload) {
@@ -3350,11 +3419,23 @@ impl Session {
                                 // the batch. Remember it so the reply
                                 // can be suppressed at 'Z' and the
                                 // batch retried on the real leader.
-                                if suppress_not_leader
-                                    && proto::parse_error_sqlstate(&payload).as_deref()
-                                        == Some("25006")
-                                {
+                                let err_code = proto::parse_error_sqlstate(&payload);
+                                if suppress_not_leader && err_code.as_deref() == Some("25006") {
                                     saw_not_leader = true;
+                                }
+                                // #688 round 4: relay backend errors
+                                // unchanged when one backend served
+                                // the cycle — its own counter decides
+                                // (B3). Rewrite only after a mid-cycle
+                                // backend change, where this backend's
+                                // session never saw the earlier pieces.
+                                // (Suppression above still keys on the
+                                // original 25006 and `!saw_executed`.)
+                                if self.cycle_crossed
+                                    && (attempt_completes > 0 || self.cycle_executed > 0)
+                                    && err_code.as_deref().is_some_and(gw_retry_safe_sqlstate)
+                                {
+                                    patch_error_sqlstate(&mut payload, "40003");
                                 }
                             }
                             b'Z' => {
@@ -3389,6 +3470,7 @@ impl Session {
                             }
                             b'C' => {
                                 saw_executed = true;
+                                attempt_completes += 1;
                                 if let Some(portal) = &plan.execute_portal {
                                     if let Some(p) = self.portals.get_mut(portal) {
                                         p.suspended = false;
@@ -3479,6 +3561,10 @@ impl Session {
             }
         }
 
+        // #688 rounds 3/4: this attempt's completes join the cycle
+        // counter (reset in `run` when the client's Sync / simple
+        // Query closes the cycle).
+        self.cycle_executed += attempt_completes;
         {
             let mut reg = self.registry.lock().await;
             reg.insert(self.pid, (self.secret, None));
@@ -3677,6 +3763,26 @@ impl Session {
     where
         W: tokio::io::AsyncWrite + Unpin,
     {
+        // #688 rounds 3/4: gateway-generated retry-safe errors
+        // (08006 transport / LISTEN loss, 57P03 no leader, 25006)
+        // after an execute of this Sync cycle completed become
+        // 40003. The gateway cannot know whether that execute
+        // committed (round 4: it does not infer from tags), and
+        // saying 40003 too often here is acceptable — saying
+        // retry-safe wrongly is not.
+        let (sqlstate_owned, message_owned);
+        let (sqlstate, message) = if self.cycle_executed > 0 && gw_retry_safe_sqlstate(sqlstate) {
+            sqlstate_owned = "40003".to_string();
+            message_owned = format!(
+                "{message}; {} execute(s) completed in this request \
+                 before the failure — check whether the write applied \
+                 before retrying",
+                self.cycle_executed
+            );
+            (sqlstate_owned.as_str(), message_owned.as_str())
+        } else {
+            (sqlstate, message)
+        };
         let mut out = proto::msg_error_response(sqlstate, severity, message);
         out.extend_from_slice(&proto::msg_ready_for_query(self.tx_status));
         proto::write_raw(write, &out).await
@@ -3702,6 +3808,13 @@ impl Session {
                 return Ok(());
             }
             self.execute_batch(read, &msgs, write).await;
+            // #688 rounds 3/4: a Sync-terminated (or simple Query)
+            // batch closes the client's cycle; Flush pieces do not.
+            if batch_sync_terminated(&msgs) {
+                self.cycle_executed = 0;
+                self.cycle_node = None;
+                self.cycle_crossed = false;
+            }
         }
     }
 
@@ -4352,6 +4465,9 @@ mod tests {
             secret: 681,
             spread_counter: 0,
             attempt_saw_error: false,
+            cycle_executed: 0,
+            cycle_node: None,
+            cycle_crossed: false,
             awaiting_sync: None,
             pending_sync_virtual: false,
             auth_user: None,
@@ -4966,6 +5082,28 @@ mod tests {
         assert_eq!(stmt_invalidation("SELECT 'DEALLOCATE s1'"), None);
     }
 
+    #[test]
+    fn gw688_round4_patch_helpers() {
+        // Round 4: the tag scan was deleted (B3) — only the patch
+        // helper (crossed-backend relay) and the code set remain.
+        // In-place patch preserves framing and other fields.
+        let mut payload = {
+            let frame = proto::msg_error_response("57014", "ERROR", "cancelled");
+            // Strip the 5-byte frame header for a payload-level test.
+            frame[5..].to_vec()
+        };
+        assert!(patch_error_sqlstate(&mut payload, "40003"));
+        assert_eq!(
+            proto::parse_error_sqlstate(&payload).as_deref(),
+            Some("40003")
+        );
+        assert!(payload.windows(9).any(|w| w == b"cancelled"));
+        assert!(gw_retry_safe_sqlstate("25006"));
+        assert!(gw_retry_safe_sqlstate("57P03"));
+        assert!(!gw_retry_safe_sqlstate("40003"));
+        assert!(!gw_retry_safe_sqlstate("22P02"));
+    }
+
     /// #688 F7: a 25006 from a later statement must not suppress and
     /// resend a batch whose earlier statement already completed on
     /// this backend (buffered CommandComplete or not); with no
@@ -5080,6 +5218,9 @@ mod tests {
             secret: 688,
             spread_counter: 0,
             attempt_saw_error: false,
+            cycle_executed: 0,
+            cycle_node: None,
+            cycle_crossed: false,
             awaiting_sync: None,
             pending_sync_virtual: false,
             auth_user: None,
@@ -5110,9 +5251,16 @@ mod tests {
             got.windows(10).any(|w| w == b"INSERT 0 1"),
             "CommandComplete relayed: {got:?}"
         );
+        // #688 round 4 changed this back: one backend served the
+        // batch, so its error relays *unchanged* (25006 verbatim) —
+        // the server's own counter decides such errors (it would
+        // have sent 40003 itself had a write committed). The
+        // gateway no longer infers transaction state from tags
+        // (B3). The relay-vs-resend behaviour is unchanged:
+        // outcome Success, nothing resent.
         assert!(
             got.windows(5).any(|w| w == b"25006"),
-            "25006 relayed verbatim: {got:?}"
+            "single-backend 25006 relays verbatim: {got:?}"
         );
         assert!(got.contains(&b'Z'), "ReadyForQuery relayed: {got:?}");
 
@@ -5131,6 +5279,38 @@ mod tests {
         assert!(
             matches!(n2, Err(_) | Ok(Ok(0))),
             "suppressed batch relays nothing, got {n2:?}"
+        );
+
+        // #688 round 3: gateway-generated errors obey the same
+        // rule. With no completed write in the cycle, 57P03 goes
+        // out verbatim; with a completed write it becomes 40003.
+        session.cycle_executed = 0;
+        session
+            .respond_error(&mut wr, "57P03", "ERROR", "no leader available")
+            .await
+            .expect("respond 57P03");
+        let n3 = tokio::time::timeout(Duration::from_secs(5), client.read(&mut buf))
+            .await
+            .expect("read timed out")
+            .expect("client read");
+        assert!(
+            buf[..n3].windows(5).any(|w| w == b"57P03"),
+            "clean-cycle 57P03 verbatim: {:?}",
+            &buf[..n3]
+        );
+        session.cycle_executed = 7;
+        session
+            .respond_error(&mut wr, "57P03", "ERROR", "no leader available")
+            .await
+            .expect("respond rewritten");
+        let n4 = tokio::time::timeout(Duration::from_secs(5), client.read(&mut buf))
+            .await
+            .expect("read timed out")
+            .expect("client read");
+        assert!(
+            buf[..n4].windows(5).any(|w| w == b"40003"),
+            "post-completion 57P03 must become 40003: {:?}",
+            &buf[..n4]
         );
 
         drop(wr);

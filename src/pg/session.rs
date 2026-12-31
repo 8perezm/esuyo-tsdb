@@ -464,6 +464,29 @@ pub(super) fn resolve_role_limits(
     }
 }
 
+/// #688 round 3/4: committed autocommit write executes of the
+/// current Sync cycle, as a lock-free counter in its own session
+/// extension (round 4: the per-execute success path must not pay
+/// session-mutex round trips — reads happen only on error paths,
+/// the one atomic add per successful write execute is the whole
+/// success-path cost). Writes staged inside an explicit
+/// transaction do not count; a COMMIT/END (incl. AND CHAIN)
+/// publishing them does. Reset at Sync and at a simple Query.
+pub(super) struct CycleCommittedWrites(pub(super) Arc<std::sync::atomic::AtomicUsize>);
+
+pub(super) fn cycle_committed_counter<C>(client: &C) -> Arc<std::sync::atomic::AtomicUsize>
+where
+    C: ClientInfo,
+{
+    client
+        .session_extensions()
+        .get_or_insert_with(|| {
+            CycleCommittedWrites(Arc::new(std::sync::atomic::AtomicUsize::new(0)))
+        })
+        .0
+        .clone()
+}
+
 pub(super) fn session_state<C>(
     client: &C,
     engine: &Arc<Engine>,
