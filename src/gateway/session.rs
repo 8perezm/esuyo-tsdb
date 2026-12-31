@@ -598,6 +598,15 @@ struct Session {
     /// configured gateway user on the pre-roles path). Applied to
     /// every backend connection via SET SESSION AUTHORIZATION.
     auth_user: Option<String>,
+    /// #688 round 3: write-executes whose CommandComplete this
+    /// gateway relayed in the current client Sync cycle (a Flush
+    /// piece does not end the cycle; a Sync-terminated or simple
+    /// Query batch does — reset in `run`). While non-zero, no
+    /// error the gateway relays or generates for this cycle may
+    /// carry a retry-safe code: the client already holds those
+    /// CommandCompletes, and a retry-safe code would invite
+    /// resending the cycle and duplicating the writes.
+    cycle_committed_writes: usize,
     /// True when `auth_user` holds no write privilege anywhere:
     /// write-classified batches are refused locally (42501) before
     /// routing; the backend enforces per-table regardless.
@@ -1688,6 +1697,7 @@ pub async fn handle_connection(
         pid,
         spread_counter: 0x2545_F491_4F6C_DD1D,
         attempt_saw_error: false,
+        cycle_committed_writes: 0,
         awaiting_sync: None,
         pending_sync_virtual: false,
         auth_user,
@@ -2904,6 +2914,75 @@ enum AttemptOutcome {
     ClientGone,
 }
 
+/// #688 round 3: codes the gateway must not relay (or generate)
+/// once a write of the same client Sync cycle already completed.
+/// Mirrors the server's retry-safe set, plus `08006` (check-first
+/// already, but 40003 names the committed count for the cycle).
+fn gw_retry_safe_sqlstate(code: &str) -> bool {
+    matches!(
+        code,
+        "40001" | "25006" | "40P01" | "55P03" | "53300" | "57014" | "57P03" | "08006"
+    )
+}
+
+/// Whether a CommandComplete payload (the command tag text, e.g.
+/// `INSERT 0 1`) reports a write. Conservative list: anything not
+/// plainly a read/tag-only completion counts.
+fn command_tag_is_write(payload: &[u8]) -> bool {
+    // First word only, allocation-free (this runs per relayed
+    // CommandComplete on the gateway hot path).
+    let end = payload
+        .iter()
+        .position(|b| b.is_ascii_whitespace())
+        .unwrap_or(payload.len());
+    let word = &payload[..end];
+    [
+        b"INSERT".as_slice(),
+        b"UPDATE",
+        b"DELETE",
+        b"MERGE",
+        b"COPY",
+        b"CREATE",
+        b"DROP",
+        b"ALTER",
+        b"TRUNCATE",
+        b"GRANT",
+        b"REVOKE",
+        b"COMMENT",
+        b"REFRESH",
+        b"CALL",
+        b"DO",
+        b"VACUUM",
+        b"CHECKPOINT",
+        b"CLUSTER",
+        b"REINDEX",
+        b"COMMIT",
+        b"END",
+    ]
+    .iter()
+    .any(|w| word.eq_ignore_ascii_case(w))
+}
+
+/// Rewrite the SQLSTATE (`'C'` field) of an ErrorResponse payload
+/// in place; all codes here are five bytes, so framing is unchanged.
+fn patch_error_sqlstate(payload: &mut [u8], code: &str) -> bool {
+    let mut pos = 0usize;
+    while pos < payload.len() && payload[pos] != 0 {
+        let field = payload[pos];
+        pos += 1;
+        let start = pos;
+        while pos < payload.len() && payload[pos] != 0 {
+            pos += 1;
+        }
+        if field == b'C' && pos - start == code.len() {
+            payload[start..pos].copy_from_slice(code.as_bytes());
+            return true;
+        }
+        pos += 1; // NUL terminator
+    }
+    false
+}
+
 impl Session {
     /// Ensure every statement this batch references without parsing
     /// it (Bind targets and Describe-statement targets) exists on
@@ -3268,6 +3347,10 @@ impl Session {
         // statement may have committed: the batch must never be
         // suppressed and resent whole on another leader.
         let mut saw_executed = false;
+        // #688 round 3: write CommandCompletes of this attempt
+        // (the session cycle counter is bumped with them when the
+        // relay ends, below).
+        let mut attempt_write_completes = 0usize;
         let mut outcome = AttemptOutcome::Success;
         if conn.write_raw(&raw).await.is_err() {
             // Batch bytes may be partially in the kernel/backend:
@@ -3328,7 +3411,7 @@ impl Session {
                     conn.read_message().await
                 };
                 match next {
-                    Ok(Some((tag, payload))) => {
+                    Ok(Some((tag, mut payload))) => {
                         match tag {
                             b'S' => {
                                 if let Some((k, v)) = parse_parameter_status(&payload) {
@@ -3350,11 +3433,25 @@ impl Session {
                                 // the batch. Remember it so the reply
                                 // can be suppressed at 'Z' and the
                                 // batch retried on the real leader.
-                                if suppress_not_leader
-                                    && proto::parse_error_sqlstate(&payload).as_deref()
-                                        == Some("25006")
-                                {
+                                let err_code = proto::parse_error_sqlstate(&payload);
+                                if suppress_not_leader && err_code.as_deref() == Some("25006") {
                                     saw_not_leader = true;
+                                }
+                                // #688 round 3: a write of this Sync
+                                // cycle already completed (this
+                                // attempt, or an earlier Flush piece
+                                // the gateway forwarded). A
+                                // retry-safe code here would invite
+                                // resending the cycle and duplicating
+                                // it: relay 40003 instead. (The
+                                // suppression above still keys on the
+                                // original 25006 and still requires
+                                // `!saw_executed`, so an unexecuted
+                                // refusal is unaffected.)
+                                if (attempt_write_completes > 0 || self.cycle_committed_writes > 0)
+                                    && err_code.as_deref().is_some_and(gw_retry_safe_sqlstate)
+                                {
+                                    patch_error_sqlstate(&mut payload, "40003");
                                 }
                             }
                             b'Z' => {
@@ -3389,6 +3486,9 @@ impl Session {
                             }
                             b'C' => {
                                 saw_executed = true;
+                                if command_tag_is_write(&payload) {
+                                    attempt_write_completes += 1;
+                                }
                                 if let Some(portal) = &plan.execute_portal {
                                     if let Some(p) = self.portals.get_mut(portal) {
                                         p.suspended = false;
@@ -3479,6 +3579,10 @@ impl Session {
             }
         }
 
+        // #688 round 3: this attempt's completed writes join the
+        // cycle counter (reset in `run` when the client's Sync /
+        // simple Query closes the cycle).
+        self.cycle_committed_writes += attempt_write_completes;
         {
             let mut reg = self.registry.lock().await;
             reg.insert(self.pid, (self.secret, None));
@@ -3677,6 +3781,25 @@ impl Session {
     where
         W: tokio::io::AsyncWrite + Unpin,
     {
+        // #688 round 3: gateway-generated retry-safe errors
+        // (08006 transport / LISTEN loss, 57P03 no leader, 25006)
+        // after a write of this Sync cycle completed become 40003:
+        // the client holds that write's CommandComplete and must
+        // check before resending anything.
+        let (sqlstate_owned, message_owned);
+        let (sqlstate, message) =
+            if self.cycle_committed_writes > 0 && gw_retry_safe_sqlstate(sqlstate) {
+                sqlstate_owned = "40003".to_string();
+                message_owned = format!(
+                    "{message}; {} write execute(s) committed in this request \
+                 before the failure — check whether the write applied \
+                 before retrying",
+                    self.cycle_committed_writes
+                );
+                (sqlstate_owned.as_str(), message_owned.as_str())
+            } else {
+                (sqlstate, message)
+            };
         let mut out = proto::msg_error_response(sqlstate, severity, message);
         out.extend_from_slice(&proto::msg_ready_for_query(self.tx_status));
         proto::write_raw(write, &out).await
@@ -3702,6 +3825,11 @@ impl Session {
                 return Ok(());
             }
             self.execute_batch(read, &msgs, write).await;
+            // #688 round 3: a Sync-terminated (or simple Query)
+            // batch closes the client's cycle; Flush pieces do not.
+            if batch_sync_terminated(&msgs) {
+                self.cycle_committed_writes = 0;
+            }
         }
     }
 
@@ -4352,6 +4480,7 @@ mod tests {
             secret: 681,
             spread_counter: 0,
             attempt_saw_error: false,
+            cycle_committed_writes: 0,
             awaiting_sync: None,
             pending_sync_virtual: false,
             auth_user: None,
@@ -4966,6 +5095,32 @@ mod tests {
         assert_eq!(stmt_invalidation("SELECT 'DEALLOCATE s1'"), None);
     }
 
+    #[test]
+    fn gw688_round3_tag_and_patch_helpers() {
+        assert!(command_tag_is_write(b"INSERT 0 1"));
+        assert!(command_tag_is_write(b"UPDATE 3"));
+        assert!(command_tag_is_write(b"COPY 12"));
+        assert!(!command_tag_is_write(b"SELECT 3"));
+        assert!(!command_tag_is_write(b"BEGIN"));
+        assert!(!command_tag_is_write(b""));
+        // In-place patch preserves framing and other fields.
+        let mut payload = {
+            let frame = proto::msg_error_response("57014", "ERROR", "cancelled");
+            // Strip the 5-byte frame header for a payload-level test.
+            frame[5..].to_vec()
+        };
+        assert!(patch_error_sqlstate(&mut payload, "40003"));
+        assert_eq!(
+            proto::parse_error_sqlstate(&payload).as_deref(),
+            Some("40003")
+        );
+        assert!(payload.windows(9).any(|w| w == b"cancelled"));
+        assert!(gw_retry_safe_sqlstate("25006"));
+        assert!(gw_retry_safe_sqlstate("57P03"));
+        assert!(!gw_retry_safe_sqlstate("40003"));
+        assert!(!gw_retry_safe_sqlstate("22P02"));
+    }
+
     /// #688 F7: a 25006 from a later statement must not suppress and
     /// resend a batch whose earlier statement already completed on
     /// this backend (buffered CommandComplete or not); with no
@@ -5080,6 +5235,7 @@ mod tests {
             secret: 688,
             spread_counter: 0,
             attempt_saw_error: false,
+            cycle_committed_writes: 0,
             awaiting_sync: None,
             pending_sync_virtual: false,
             auth_user: None,
@@ -5110,9 +5266,18 @@ mod tests {
             got.windows(10).any(|w| w == b"INSERT 0 1"),
             "CommandComplete relayed: {got:?}"
         );
+        // #688 round 3 changed this expectation: stmt1's write
+        // completed, so the retry-safe 25006 must not invite
+        // resending the batch — the gateway relays 40003. (The
+        // relay-vs-resend behaviour this test was written for is
+        // unchanged: outcome Success, nothing resent.)
         assert!(
-            got.windows(5).any(|w| w == b"25006"),
-            "25006 relayed verbatim: {got:?}"
+            got.windows(5).any(|w| w == b"40003"),
+            "25006 after a completed write relays as 40003: {got:?}"
+        );
+        assert!(
+            !got.windows(5).any(|w| w == b"25006"),
+            "no retry-safe 25006 after a completed write: {got:?}"
         );
         assert!(got.contains(&b'Z'), "ReadyForQuery relayed: {got:?}");
 
@@ -5131,6 +5296,38 @@ mod tests {
         assert!(
             matches!(n2, Err(_) | Ok(Ok(0))),
             "suppressed batch relays nothing, got {n2:?}"
+        );
+
+        // #688 round 3: gateway-generated errors obey the same
+        // rule. With no completed write in the cycle, 57P03 goes
+        // out verbatim; with a completed write it becomes 40003.
+        session.cycle_committed_writes = 0;
+        session
+            .respond_error(&mut wr, "57P03", "ERROR", "no leader available")
+            .await
+            .expect("respond 57P03");
+        let n3 = tokio::time::timeout(Duration::from_secs(5), client.read(&mut buf))
+            .await
+            .expect("read timed out")
+            .expect("client read");
+        assert!(
+            buf[..n3].windows(5).any(|w| w == b"57P03"),
+            "clean-cycle 57P03 verbatim: {:?}",
+            &buf[..n3]
+        );
+        session.cycle_committed_writes = 7;
+        session
+            .respond_error(&mut wr, "57P03", "ERROR", "no leader available")
+            .await
+            .expect("respond rewritten");
+        let n4 = tokio::time::timeout(Duration::from_secs(5), client.read(&mut buf))
+            .await
+            .expect("read timed out")
+            .expect("client read");
+        assert!(
+            buf[..n4].windows(5).any(|w| w == b"40003"),
+            "post-completion 57P03 must become 40003: {:?}",
+            &buf[..n4]
         );
 
         drop(wr);

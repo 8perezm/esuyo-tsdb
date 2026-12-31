@@ -5568,3 +5568,147 @@ async fn side_effecting_reads_are_leader_bound_through_gateway() {
     gw.shutdown().await;
     cluster.proxy.shutdown().await;
 }
+
+/// #688 round 3 (Finding R2-F1 through the gateway): one client
+/// Sync cycle split by a Flush. Piece 1 (64 pipelined INSERT
+/// executes) commits on the leader and the client receives its
+/// 64 CommandCompletes; piece 2 is cancelled before its first
+/// execute builds (fault-inject pause at 0, real CancelRequest
+/// forwarded by the gateway). The client must receive 40003 —
+/// never retry-safe 57014 — and exactly 64 CommandCompletes for
+/// the cycle. Deterministic: the pause parks the second piece's
+/// coalesced build until released.
+#[cfg(feature = "fault-inject")]
+#[tokio::test(flavor = "multi_thread")]
+async fn gw688_flush_split_cancel_after_prefix_is_40003() {
+    use esuyo_tsdb::{arm_insert_many_pause, insert_many_pause_reached, release_insert_many_pause};
+
+    let cluster = Cluster3::start().await;
+    let gw = start(gw_config(&cluster, AuthMode::Trust, None, 1000))
+        .await
+        .expect("gateway");
+    let addr = gw.local_addr();
+    let mut raw = RawClient::connect(addr).await;
+
+    let msgs = raw
+        .roundtrip(&[query_frame(
+            "CREATE TABLE t688gw (ts TIMESTAMP, sym SYMBOL, qty LONG)",
+        )])
+        .await;
+    assert!(error_code(&msgs).is_none(), "create: {msgs:?}");
+
+    // Parse the fast INSERT once (unnamed statement).
+    let msgs = raw
+        .roundtrip(&[
+            parse_frame("", "INSERT INTO t688gw VALUES ($1, $2, $3)", &[0, 0, 0]),
+            sync_frame(),
+        ])
+        .await;
+    assert!(error_code(&msgs).is_none(), "parse: {msgs:?}");
+
+    fn piece(n: i64, qty0: i64, hour: u32) -> Vec<u8> {
+        let mut wire = Vec::new();
+        for i in 0..n {
+            let ts = format!("2026-12-11 {:02}:{:02}:{:02}", hour, (i / 60) % 60, i % 60);
+            wire.extend(bind_frame(
+                "",
+                "",
+                &[0, 0, 0],
+                &[
+                    Some(ts.into_bytes()),
+                    Some(b"A".to_vec()),
+                    Some((qty0 + i).to_string().into_bytes()),
+                ],
+                &[],
+            ));
+            wire.extend(execute_frame("", 0));
+        }
+        wire
+    }
+
+    // Piece 1: 64 executes + Flush (no Sync, so no ReadyForQuery).
+    let mut wire = piece(64, 1000, 10);
+    wire.extend(frame(b'H', &[]));
+    raw.write.write_all(&wire).await.expect("write piece1");
+    raw.write.flush().await.expect("flush piece1");
+    let mut piece1: Vec<(u8, Vec<u8>)> = Vec::new();
+    while piece1.iter().filter(|(t, _)| *t == b'C').count() < 64 {
+        let msg = tokio::time::timeout(Duration::from_secs(20), read_one(&mut raw.read))
+            .await
+            .expect("piece1 read timed out")
+            .expect("piece1 closed");
+        piece1.push(msg);
+    }
+    assert!(error_code(&piece1).is_none(), "piece1 errored: {piece1:?}");
+    assert_eq!(
+        piece1.iter().filter(|(t, _)| *t == b'Z').count(),
+        0,
+        "Flush piece must not end with ReadyForQuery through the gateway"
+    );
+
+    // Piece 2: parked at execute 0 of its coalesced build, then a
+    // real CancelRequest (to the gateway, which forwards it to the
+    // backend session running the batch), then release.
+    arm_insert_many_pause(0);
+    let mut wire = piece(64, 2000, 12);
+    wire.extend(sync_frame());
+    raw.write.write_all(&wire).await.expect("write piece2");
+    raw.write.flush().await.expect("flush piece2");
+    let deadline = std::time::Instant::now() + Duration::from_secs(20);
+    while !insert_many_pause_reached() {
+        assert!(std::time::Instant::now() < deadline, "pause never reached");
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    // Repeat the CancelRequest: under suite-parallel load one
+    // forwarded cancel can take longer than a fixed settle to
+    // latch on the backend token (the first gate run released
+    // into a lost race and piece 2 completed all 64 executes).
+    // Cancels are idempotent; the pause stays parked throughout.
+    for _ in 0..5 {
+        let mut cancel = TcpStream::connect(addr).await.expect("cancel connect");
+        let mut pkt = Vec::new();
+        pkt.extend_from_slice(&16i32.to_be_bytes());
+        pkt.extend_from_slice(&80877102i32.to_be_bytes());
+        pkt.extend_from_slice(&raw._pid.to_be_bytes());
+        pkt.extend_from_slice(&raw._secret.to_be_bytes());
+        cancel.write_all(&pkt).await.expect("write cancel");
+        tokio::time::sleep(Duration::from_millis(150)).await;
+    }
+    release_insert_many_pause();
+
+    let mut piece2: Vec<(u8, Vec<u8>)> = Vec::new();
+    loop {
+        let (tag, payload) = tokio::time::timeout(Duration::from_secs(20), read_one(&mut raw.read))
+            .await
+            .expect("piece2 read timed out")
+            .expect("piece2 closed");
+        let done = tag == b'Z';
+        piece2.push((tag, payload));
+        if done {
+            break;
+        }
+    }
+    let completes_piece2 = piece2.iter().filter(|(t, _)| *t == b'C').count();
+    let completes_total = 64 + completes_piece2;
+    assert_eq!(
+        completes_piece2, 0,
+        "piece 2 committed nothing of its own: {piece2:?}"
+    );
+    assert_eq!(
+        error_code(&piece2).as_deref(),
+        Some("40003"),
+        "flush-split cancel through the gateway must be 40003 \
+         (client received {completes_total} CommandCompletes for \
+         the cycle), never 57014: {piece2:?}"
+    );
+    assert_eq!(completes_total, 64, "CommandCompletes received: N=64");
+
+    assert_eq!(
+        engine_count(&cluster.leader.engine, "SELECT count(*) FROM t688gw"),
+        64,
+        "leader holds exactly piece 1"
+    );
+
+    gw.shutdown().await;
+    cluster.proxy.shutdown().await;
+}

@@ -2602,5 +2602,104 @@ async fn coalesced_insert_cancel_after_prefix_is_40003_with_completes() {
     let rows = engine_value_rows(&engine, "SELECT count(*) FROM t688f");
     assert_eq!(rows, vec![vec![Value::Long(512)]]);
 
+    // #688 round 3 (gateway finding R2-F1, direct shape): the same
+    // Sync cycle split by a Flush. Piece 1 (64 executes) commits
+    // and reports 64 CommandCompletes at Flush — no ReadyForQuery.
+    // Piece 2 is cancelled before its first execute builds
+    // (pause at 0): it committed nothing of its own, so the old
+    // per-flush count was 0 and the answer was retry-safe 57014,
+    // inviting a resend of the whole cycle. The per-cycle count
+    // (64) must make it 40003.
+    let mut wire = Vec::new();
+    for i in 0..64i64 {
+        let ts = format!("2026-12-11 11:{:02}:{:02}", (i / 60) % 60, i % 60);
+        wire.extend(bind_msg(
+            "",
+            "",
+            &[0, 0, 0],
+            &[
+                Some(ts.into_bytes()),
+                Some(b"A".to_vec()),
+                Some((1000 + i).to_string().into_bytes()),
+            ],
+            &[],
+        ));
+        wire.extend(execute_msg("", 0));
+    }
+    wire.extend(flush_msg());
+    stream.write_all(&wire).await.expect("write flush piece");
+    let mut piece1 = Vec::new();
+    while count_kind(&piece1, b'C') < 64 {
+        let msg = read_backend_msg(&mut stream)
+            .await
+            .expect("piece1 response before Flush completes");
+        piece1.push(msg);
+    }
+    assert_eq!(
+        count_kind(&piece1, b'C'),
+        64,
+        "piece1 completes: {piece1:?}"
+    );
+    assert!(error_code(&piece1).is_none(), "piece1 errored: {piece1:?}");
+    assert_eq!(count_kind(&piece1, b'Z'), 0, "Flush sends no ReadyForQuery");
+
+    arm_insert_many_pause(0);
+    let mut wire = Vec::new();
+    for i in 0..64i64 {
+        let ts = format!("2026-12-11 12:{:02}:{:02}", (i / 60) % 60, i % 60);
+        wire.extend(bind_msg(
+            "",
+            "",
+            &[0, 0, 0],
+            &[
+                Some(ts.into_bytes()),
+                Some(b"A".to_vec()),
+                Some((2000 + i).to_string().into_bytes()),
+            ],
+            &[],
+        ));
+        wire.extend(execute_msg("", 0));
+    }
+    wire.extend(sync_msg());
+    stream.write_all(&wire).await.expect("write second piece");
+    let deadline = Instant::now() + Duration::from_secs(15);
+    while !insert_many_pause_reached() {
+        assert!(
+            Instant::now() < deadline,
+            "second-piece pause never reached"
+        );
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    let mut cancel = TcpStream::connect(addr).await.expect("cancel connect");
+    let mut pkt = Vec::new();
+    pkt.extend_from_slice(&16i32.to_be_bytes());
+    pkt.extend_from_slice(&80877102i32.to_be_bytes());
+    pkt.extend_from_slice(&backend_pid.to_be_bytes());
+    pkt.extend_from_slice(&backend_secret.to_be_bytes());
+    cancel.write_all(&pkt).await.expect("write cancel");
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    release_insert_many_pause();
+
+    let msgs2 = read_until_ready(&mut stream).await;
+    assert_eq!(
+        count_kind(&msgs2, b'C'),
+        0,
+        "piece 2 committed nothing of its own: {msgs2:?}"
+    );
+    assert_eq!(
+        error_code(&msgs2).as_deref(),
+        Some("40003"),
+        "flush-split cancel after a committed piece must be 40003 \
+         (client received 64 CommandCompletes in piece 1), never \
+         57014: {msgs2:?}"
+    );
+    assert_eq!(ready_status(&msgs2), Some(b'I'));
+    // Total CommandCompletes the client received for this cycle
+    // before the error: 64 (piece 1) + 0 (piece 2).
+    assert_eq!(count_kind(&piece1, b'C') + count_kind(&msgs2, b'C'), 64);
+
+    let rows = engine_value_rows(&engine, "SELECT count(*) FROM t688f");
+    assert_eq!(rows, vec![vec![Value::Long(512 + 64)]]);
+
     handle.shutdown().await;
 }

@@ -228,6 +228,7 @@ use self::core::note_portal_created;
 use self::core::note_statement_name;
 use self::core::pump_notifications_for_client;
 use self::core::reconcile_tx_status_after_error;
+use self::core::rewrite_retry_safe;
 use self::core::run_engine_blocking;
 use self::core::run_engine_blocking_typed_lane;
 use self::core::savepoint_name_token;

@@ -279,6 +279,18 @@ pub(super) struct SessionState {
     /// pipeline are consumed silently until Sync (PostgreSQL
     /// pipeline error semantics).
     pub(super) skip_until_sync: bool,
+    /// #688 round 3: executes of the current Sync cycle (extended
+    /// protocol) that committed as autocommit writes. Set by
+    /// `flush_deferred` (per committed execute), `do_query` (per
+    /// non-deferred write execute / COMMIT of staged writes) and
+    /// COPY finish; reset at Sync and at a simple Query. While it
+    /// is non-zero, no error in this cycle may carry a retry-safe
+    /// SQLSTATE: the client already holds CommandCompletes for
+    /// those executes, and a retry-safe code would invite resending
+    /// the request and duplicating them. Writes staged inside an
+    /// explicit transaction do not count (nothing is committed
+    /// until COMMIT, and an error aborts the block whole).
+    pub(super) cycle_committed_writes: usize,
     /// Sequence number assigned to the next deferred execute in
     /// this sync cycle (reset at Sync / simple Query). Describe
     /// markers and batch `first_seq` s are expressed in it.

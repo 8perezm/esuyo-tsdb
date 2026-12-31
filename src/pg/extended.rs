@@ -332,32 +332,36 @@ where
         Outcome::Done(rows) => (rows, None),
         Outcome::Failed(rows, info) => (rows, Some(info)),
     };
-    // #688 F3: executes before the failing one committed as their
-    // own autocommit statements and their CommandCompletes are
-    // sent below. A retry-safe code (57014/40001/25006/…) on the
-    // failing execute must not invite resending the batch: report
-    // 40003 naming the committed count. Hard errors keep their
-    // code. Applies to the sequential fallback too.
-    let error_info = error_info.map(|info| {
-        if !committed_rows.is_empty()
-            && matches!(
-                info.code.as_str(),
-                "40001" | "25006" | "40P01" | "55P03" | "57014" | "57P03" | "53300"
-            )
-        {
-            err_info(
-                "40003",
-                format!(
-                    "{}; {} execute(s) committed before the failure — check \
-                     whether the write applied before retrying",
-                    info.message,
-                    committed_rows.len()
-                ),
-            )
-        } else {
-            info
-        }
-    });
+    // #688 F3, round 3: executes before the failing one committed
+    // as their own autocommit statements and their
+    // CommandCompletes are sent below. A retry-safe code
+    // (57014/40001/25006/…) on the failing execute must not invite
+    // resending the request: report 40003 naming the committed
+    // count. Hard errors keep their code. Applies to the
+    // sequential fallback too.
+    //
+    // Round 3 (gateway finding R2-F1): the count is per Sync
+    // cycle, not per flush. One client request reaches this flush
+    // in several pieces whenever the client (or the gateway
+    // forwarding for it) sends Flush — or a large pipeline split
+    // over reads — between executes: an earlier flush of the same
+    // cycle already committed executes (and sent their
+    // CommandCompletes), so a later flush that commits nothing of
+    // its own still may not answer retry-safe. The cycle counter
+    // is bumped here for autocommit commits only (inside an
+    // explicit block the sequential fallback stages; an error
+    // aborts the block whole, so nothing committed yet) and is
+    // reset at Sync / simple Query.
+    let cycle_before = lock_session(&session).cycle_committed_writes;
+    let in_explicit_tx = {
+        let sid = lock_session(&session).seq_session_id;
+        inner.engine.explicit_tx_is_active(sid)
+    };
+    if !in_explicit_tx && !committed_rows.is_empty() {
+        lock_session(&session).cycle_committed_writes += committed_rows.len();
+    }
+    let error_info = error_info
+        .map(|info| rewrite_retry_safe(&info, cycle_before + committed_rows.len()).unwrap_or(info));
     let committed_sets = committed_rows.len();
 
     for (i, rows_affected) in committed_rows.iter().enumerate() {
@@ -1070,6 +1074,10 @@ impl ExtendedQueryHandler for Backend {
                             return Ok(());
                         }
                         lock_session(&session).deferred_binds_credit = 0;
+                        // #688 round 3: the flush above may have
+                        // committed executes of this same cycle.
+                        let committed = lock_session(&session).cycle_committed_writes;
+                        let info = rewrite_retry_safe(&info, committed).unwrap_or(info);
                         let _ = client
                             .send(PgWireBackendMessage::ErrorResponse(info.into()))
                             .await;
@@ -1533,6 +1541,9 @@ impl ExtendedQueryHandler for Backend {
             g.skip_until_sync = false;
             g.deferred_binds_credit = 0;
             g.deferred_execute_seq = 0;
+            // #688 round 3: Sync ends the cycle the counter
+            // belongs to (Flush does not).
+            g.cycle_committed_writes = 0;
             g.deferred_no_data.clear();
             g.deferred_parse_complete_after.clear();
             g.ext_notify_pumped = false;
@@ -1599,6 +1610,8 @@ impl ExtendedQueryHandler for Backend {
                 mark_extended_error(client, &self.inner);
                 // #596 pipeline semantics (below).
                 lock_session(&session).skip_until_sync = true;
+                let committed = lock_session(&session).cycle_committed_writes;
+                let info = rewrite_retry_safe(&info, committed).unwrap_or(info);
                 return Ok(Response::Error(Box::new(info)));
             }
         };
@@ -1610,7 +1623,20 @@ impl ExtendedQueryHandler for Backend {
         // the error path below destroys only a portal whose own
         // execution actually failed.
         let rejected_aborted = client.transaction_status() == TransactionStatus::Error;
-        let resp = handle_sql(
+        // #688 round 3 per-cycle accounting (see `flush_deferred`):
+        // capture the pre-execution transaction shape so a success
+        // below can be counted only when it actually committed —
+        // an autocommit write execute, or a COMMIT publishing
+        // writes staged earlier in the block (`wrote_in_tx` is
+        // cleared inside COMMIT's own handling, hence "before").
+        let (tx_active_before, wrote_before) = {
+            let g = lock_session(&session);
+            (
+                self.inner.engine.explicit_tx_is_active(g.seq_session_id),
+                g.wrote_in_tx,
+            )
+        };
+        let mut resp = handle_sql(
             &self.inner,
             client,
             &parsed.sql,
@@ -1618,6 +1644,28 @@ impl ExtendedQueryHandler for Backend {
             Some(&portal.result_column_format),
         )
         .await;
+        match &mut resp {
+            Response::Error(info) => {
+                let committed = lock_session(&session).cycle_committed_writes;
+                if let Some(rewritten) = rewrite_retry_safe(info, committed) {
+                    **info = rewritten;
+                }
+            }
+            Response::Execution(_) | Response::Query(_) => {
+                if matches!(classify(&parsed.sql), SessionCmd::Other)
+                    && statement_may_write(&parsed.sql)
+                    && !tx_active_before
+                {
+                    lock_session(&session).cycle_committed_writes += 1;
+                }
+            }
+            Response::TransactionEnd(_)
+                if matches!(classify(&parsed.sql), SessionCmd::Commit) && wrote_before =>
+            {
+                lock_session(&session).cycle_committed_writes += 1;
+            }
+            _ => {}
+        }
         // #596: PostgreSQL consumes silently every extended
         // message after an error until Sync. The deferred-batch
         // paths already set this; an ordinary Execute error must
