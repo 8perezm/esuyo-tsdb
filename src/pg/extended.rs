@@ -413,6 +413,7 @@ where
                     ))
                     .await;
             }
+            let plan_class = info.code.starts_with("42");
             let _ = client
                 .send(PgWireBackendMessage::ErrorResponse(info.into()))
                 .await;
@@ -429,7 +430,137 @@ where
             }
             let sid = lock_session(&session).seq_session_id;
             inner.engine.explicit_tx_mark_aborted(sid);
+            // #670 round 2: deferred executes never reach
+            // `do_query`, so record a class-42 (analysis)
+            // failure here; `apply_deferred_plan_removal` (at
+            // Sync/Describe, where the portal store is in scope)
+            // destroys the unnamed portal — and the unnamed
+            // statement when bound from it — exactly as
+            // `do_query` does for a plan failure. Runtime
+            // failures keep both.
+            if plan_class {
+                lock_session(&session).deferred_plan_error = true;
+            }
             Ok((true, 0))
+        }
+    }
+}
+
+/// #670 round 2: apply a deferred batch's plan-class failure
+/// recorded by `flush_deferred` — destroy the unnamed portal,
+/// and the unnamed statement when the portal was bound from
+/// it. No-op when no such failure is pending. Called at Sync
+/// (after the flush that may just have set the flag) and at
+/// Describe, the two points where a stale portal would
+/// otherwise become observable.
+pub(super) fn apply_deferred_plan_removal<C>(
+    client: &mut C,
+    session: &std::sync::Mutex<SessionState>,
+) where
+    C: ClientPortalStore,
+    C::PortalStore: PortalStore<Statement = PgStatement>,
+{
+    let plan_error = std::mem::take(&mut lock_session(session).deferred_plan_error);
+    if !plan_error {
+        return;
+    }
+    let bound_from_unnamed = matches!(
+        client.portal_store().get_portal(pgwire::api::DEFAULT_NAME),
+        Some(Entry::Value(p)) if p.statement.id == pgwire::api::DEFAULT_NAME
+    );
+    client.portal_store().rm_portal(pgwire::api::DEFAULT_NAME);
+    if bound_from_unnamed {
+        client
+            .portal_store()
+            .rm_statement(pgwire::api::DEFAULT_NAME);
+    }
+}
+
+/// #670 round 2 speed fix: the NoData test for an aborted
+/// Describe must not re-prepare the statement on the common
+/// shapes (a prepare per aborted Describe measured +11% on an
+/// abort-heavy workload). Session commands mirror
+/// `get_result_schema`'s empty list; INSERT/UPDATE/DELETE
+/// without RETURNING and SELECT-like statements are decided
+/// by first word; everything else (WITH, quoted SQL, role
+/// statements, EXPLAIN, ...) falls back to the prepare-based
+/// result schema, whose errors count as row-producing.
+fn aborted_describe_no_data(
+    parser: &PgQueryParser,
+    stmt: &PgStatement,
+    column_format: Option<&Format>,
+) -> bool {
+    // Fast path by first word (no quotes that could hide a
+    // RETURNING keyword): DML without RETURNING is NoData,
+    // SELECT-shaped statements are row-producing. Everything
+    // else falls through to the classify-based decision.
+    if !stmt.sql.contains('\'') && !stmt.sql.contains('"') {
+        let first = first_word(strip_leading_comments(&stmt.sql)).0;
+        if first.eq_ignore_ascii_case("INSERT")
+            || first.eq_ignore_ascii_case("UPDATE")
+            || first.eq_ignore_ascii_case("DELETE")
+        {
+            return !stmt
+                .sql
+                .split(|c: char| !c.is_ascii_alphanumeric() && c != '_')
+                .any(|w| w.eq_ignore_ascii_case("RETURNING"));
+        }
+        if first.eq_ignore_ascii_case("SELECT")
+            || first.eq_ignore_ascii_case("VALUES")
+            || first.eq_ignore_ascii_case("TABLE")
+        {
+            return false;
+        }
+    }
+    match classify(&stmt.sql) {
+        SessionCmd::Show(_) | SessionCmd::ShowAll | SessionCmd::Unsupported(_) => false,
+        SessionCmd::Declare { .. }
+        | SessionCmd::Fetch { .. }
+        | SessionCmd::Move { .. }
+        | SessionCmd::Close(_)
+        | SessionCmd::Set(_)
+        | SessionCmd::SetLocal(_)
+        | SessionCmd::RoleSet(_)
+        | SessionCmd::Reset(_)
+        | SessionCmd::Begin
+        | SessionCmd::LockTable { .. }
+        | SessionCmd::Commit
+        | SessionCmd::Rollback
+        | SessionCmd::Savepoint(_)
+        | SessionCmd::ReleaseSavepoint(_)
+        | SessionCmd::RollbackToSavepoint(_)
+        | SessionCmd::DiscardAll
+        | SessionCmd::DiscardOther(_)
+        | SessionCmd::Listen(_)
+        | SessionCmd::Unlisten(_)
+        | SessionCmd::Notify { .. }
+        | SessionCmd::ListenBad(_)
+        | SessionCmd::CopyIn(_)
+        | SessionCmd::CopyOut(_)
+        | SessionCmd::Deallocate(_)
+        | SessionCmd::CopyBad(..) => true,
+        SessionCmd::Other => {
+            if crate::sql::roles::is_role_statement_sql(&stmt.sql) {
+                return true;
+            }
+            if !stmt.sql.contains('\'') && !stmt.sql.contains('"') {
+                let first = first_word(strip_leading_comments(&stmt.sql)).0;
+                let upper = first.to_ascii_uppercase();
+                match upper.as_str() {
+                    "INSERT" | "UPDATE" | "DELETE" => {
+                        return !stmt
+                            .sql
+                            .split(|c: char| !c.is_ascii_alphanumeric() && c != '_')
+                            .any(|w| w.eq_ignore_ascii_case("RETURNING"));
+                    }
+                    "SELECT" | "VALUES" | "TABLE" => return false,
+                    _ => {}
+                }
+            }
+            parser
+                .get_result_schema(stmt, column_format)
+                .map(|f| f.is_empty())
+                .unwrap_or(false)
         }
     }
 }
@@ -668,9 +799,16 @@ impl ExtendedQueryHandler for Backend {
         let session = session_state(client, &self.inner.engine);
         let skip = lock_session(&session).skip_until_sync;
         let tx_error = client.transaction_status() == TransactionStatus::Error;
-        if !skip {
-            pump_notifications_at_ext_start(client, &self.inner, &session).await?;
+        // #670 round 2 (F2, PostgreSQL 18.7 measured): a Bind in a
+        // pipeline already aborted by an earlier error is consumed
+        // silently and creates NO portal — PostgreSQL consumes the
+        // whole pipeline until Sync. Creating one here left a stale
+        // portal that #670's in-block Sync survival then kept
+        // describable/executable inside the aborted block.
+        if skip {
+            return Ok(());
         }
+        pump_notifications_at_ext_start(client, &self.inner, &session).await?;
 
         let mut suppress = false;
         let mut suppress_sql = String::new();
@@ -787,15 +925,6 @@ impl ExtendedQueryHandler for Backend {
                 client.portal_store().put_empty_portal(portal_name);
             }
             None => {
-                // Pipeline-aborted Bind (skip_until_sync): consumed
-                // silently like every other pipelined message until
-                // Sync — its Parse was skipped too, so the statement
-                // legitimately does not exist here (#596/#670: a
-                // failed unnamed Execute now destroys its statement,
-                // making this reachable in the 596 pipeline shape).
-                if skip {
-                    return Ok(());
-                }
                 mark_extended_error(client, &self.inner);
                 // PostgreSQL's invalid_sql_statement_name (26000)
                 // text, not pgwire's "Statement not found for name".
@@ -983,13 +1112,34 @@ impl ExtendedQueryHandler for Backend {
         // #622 class: a suspended/finished portal fetched while
         // the transaction is aborted must not stream its rows —
         // pgwire's fetch path bypasses `do_query`'s 25P02 gate,
-        // so enforce it here (an Initial portal still goes
-        // through do_query, whose gate and ROLLBACK TO handling
-        // decide; the pre-clear below runs after this check for
-        // those).
+        // so enforce it here. Clearable statements (endings /
+        // ROLLBACK TO) still go through `do_query` below, whose
+        // pre-clear decides; the check below extends the same
+        // 25P02 to Initial portals of non-clearable statements
+        // (#670 round 2 speed, see inline comment).
         if client.transaction_status() == TransactionStatus::Error {
             let execute_name = message.name.as_deref().unwrap_or(pgwire::api::DEFAULT_NAME);
             if let Some(Entry::Value(p)) = client.portal_store().get_portal(execute_name) {
+                // #670 round 2 speed: an Execute in an already
+                // aborted block that `handle_sql` would reject
+                // with 25P02 (everything except the endings /
+                // ROLLBACK TO that clear the aborted state in
+                // `do_query`) is rejected here directly — the
+                // portal is kept, as in PostgreSQL (F1), without
+                // paying decode + `do_query` for a refusal.
+                let sql = &p.statement.statement.sql;
+                let first = first_word(strip_leading_comments(sql)).0;
+                let clearable = first.eq_ignore_ascii_case("COMMIT")
+                    || first.eq_ignore_ascii_case("END")
+                    || first.eq_ignore_ascii_case("ROLLBACK");
+                if !clearable {
+                    return Err(PgWireError::UserError(Box::new(ErrorInfo::new(
+                        SEVERITY_ERROR.to_owned(),
+                        "25P02".to_owned(),
+                        "current transaction is aborted, commands ignored until end of transaction block"
+                            .to_string(),
+                    ))));
+                }
                 let state_arc = p.state();
                 let st = state_arc.lock().await;
                 if !matches!(&*st, pgwire::api::portal::PortalExecutionState::Initial) {
@@ -1056,6 +1206,11 @@ impl ExtendedQueryHandler for Backend {
             let session = session_state(client, &self.inner.engine);
             pump_notifications_at_ext_start(client, &self.inner, &session).await?;
         }
+        // #670 round 2: a deferred plan-class failure recorded
+        // by an earlier flush destroys the unnamed portal (and
+        // its statement when bound from it) before this
+        // Describe's existence check.
+        apply_deferred_plan_removal(client, &session_state(client, &self.inner.engine));
         // #635/#624/#670 (PostgreSQL 18.7 measured): the existence
         // check comes first — a missing portal is 34000 (the
         // same answer Execute gives for a portal destroyed at
@@ -1104,18 +1259,25 @@ impl ExtendedQueryHandler for Backend {
                         if aborted {
                             let no_data = match &entry {
                                 Entry::Empty => true,
-                                Entry::Value(p) => self
-                                    .query_parser()
-                                    .get_result_schema(
-                                        &p.statement.statement,
-                                        Some(&p.result_column_format),
-                                    )
-                                    .map(|f| f.is_empty())
-                                    .unwrap_or(false),
+                                Entry::Value(p) => aborted_describe_no_data(
+                                    &self.query_parser(),
+                                    &p.statement.statement,
+                                    Some(&p.result_column_format),
+                                ),
                             };
                             if !no_data {
                                 return Err(aborted_err());
                             }
+                            // #670 round 2 speed: answer NoData
+                            // directly — falling through to
+                            // `_on_describe` would re-prepare the
+                            // statement per aborted Describe.
+                            client
+                                .feed(PgWireBackendMessage::NoData(
+                                    pgwire::messages::data::NoData::new(),
+                                ))
+                                .await?;
+                            return Ok(());
                         }
                     }
                 }
@@ -1138,15 +1300,58 @@ impl ExtendedQueryHandler for Backend {
                         if aborted {
                             let no_data = match &entry {
                                 Entry::Empty => true,
-                                Entry::Value(s) => self
-                                    .query_parser()
-                                    .get_result_schema(&s.statement, None)
-                                    .map(|f| f.is_empty())
-                                    .unwrap_or(false),
+                                Entry::Value(s) => aborted_describe_no_data(
+                                    &self.query_parser(),
+                                    &s.statement,
+                                    None,
+                                ),
                             };
                             if !no_data {
                                 return Err(aborted_err());
                             }
+                            // #670 round 2 speed: answer directly
+                            // — falling through to `_on_describe`
+                            // would re-prepare via
+                            // `get_result_schema` per aborted
+                            // Describe. Parameter types use the
+                            // cheap merge pgwire's default
+                            // `do_describe_statement` performs
+                            // (client hints over server-inferred
+                            // `get_parameter_types`, which does not
+                            // re-prepare); Empty sends an empty
+                            // ParameterDescription, as pgwire's
+                            // `no_data()` response does.
+                            let oids: Vec<u32> = match &entry {
+                                Entry::Empty => Vec::new(),
+                                Entry::Value(s) => {
+                                    let server_types =
+                                        self.query_parser().get_parameter_types(&s.statement)?;
+                                    let len =
+                                        std::cmp::max(s.parameter_types.len(), server_types.len());
+                                    (0..len)
+                                        .map(|idx| {
+                                            s.parameter_types
+                                                .get(idx)
+                                                .cloned()
+                                                .flatten()
+                                                .or_else(|| server_types.get(idx).cloned())
+                                                .unwrap_or(Type::UNKNOWN)
+                                                .oid()
+                                        })
+                                        .collect()
+                                }
+                            };
+                            client
+                                .feed(PgWireBackendMessage::ParameterDescription(
+                                    pgwire::messages::data::ParameterDescription::new(oids),
+                                ))
+                                .await?;
+                            client
+                                .feed(PgWireBackendMessage::NoData(
+                                    pgwire::messages::data::NoData::new(),
+                                ))
+                                .await?;
+                            return Ok(());
                         }
                     }
                 }
@@ -1270,6 +1475,10 @@ impl ExtendedQueryHandler for Backend {
         let flush_result = flush_deferred(&self.inner, client).await;
         cancel_cycle_end(client);
         flush_result?;
+        // #670 round 2: a deferred plan-class failure in this
+        // or an earlier cycle destroys the unnamed portal (and
+        // its unnamed statement when bound from it) here.
+        apply_deferred_plan_removal(client, &session_state(client, &self.inner.engine));
         let (sid, has_portals) = {
             let session = session_state(client, &self.inner.engine);
             let mut g = lock_session(&session);
@@ -1346,6 +1555,13 @@ impl ExtendedQueryHandler for Backend {
             }
         };
         clear_aborted_for_rollback_to(client, &parsed.sql);
+        // #670 round 2 (F1): an Execute that arrives while the
+        // block is ALREADY aborted is rejected with 25P02 without
+        // running — PostgreSQL keeps its portal and statement.
+        // Capture that here (after the ROLLBACK TO pre-clear) so
+        // the error path below destroys only a portal whose own
+        // execution actually failed.
+        let rejected_aborted = client.transaction_status() == TransactionStatus::Error;
         let resp = handle_sql(
             &self.inner,
             client,
@@ -1363,19 +1579,55 @@ impl ExtendedQueryHandler for Backend {
         // `reconcile_tx_status_after_error`.
         if matches!(resp, Response::Error(_)) {
             lock_session(&session).skip_until_sync = true;
-            // #670: PostgreSQL destroys the portal whose Execute
-            // failed (a plan-time failure such as a missing
-            // relation leaves no portal to Describe afterwards:
-            // 34000, named or unnamed), and with an unnamed
-            // portal the unnamed statement it was bound from
-            // (26000 on a later Describe). Statements bound by
-            // name survive their portal, as in PostgreSQL.
-            let portal_name = portal.name.clone();
-            client.portal_store().rm_portal(&portal_name);
-            if portal_name == pgwire::api::DEFAULT_NAME {
-                client
-                    .portal_store()
-                    .rm_statement(pgwire::api::DEFAULT_NAME);
+            // #670: PostgreSQL's lifetimes by error class
+            // (18.7 measured, probes 4/5): a plan-time failure
+            // (missing relation/column — esuyo reaches it at
+            // Execute, PG at Parse) leaves no portal to
+            // Describe afterwards (34000) and destroys the
+            // unnamed statement when this portal was bound
+            // from it (26000; an unrelated unnamed statement
+            // survives a portal bound from a named statement).
+            // A runtime failure (division by zero, duplicate
+            // key, failed COMMIT publish) keeps both, as does
+            // an Execute rejected 25P02 because the block was
+            // already aborted (F1: it never ran). Statements
+            // bound by name always survive their portal.
+            // Plan failure is detected two ways (either is
+            // enough): re-preparing fails for analysis errors
+            // esuyo defers to Execute, and class-42 SQLSTATEs
+            // are PostgreSQL's access/analysis class (missing
+            // relation/column, privilege, undefined object) —
+            // prepare alone misses INSERTs into missing tables,
+            // whose target esuyo does not resolve when
+            // preparing. Runtime classes (22/23/40/53...) and
+            // session commands (COMMIT/SET/...) are kept.
+            let resp_code = match &resp {
+                Response::Error(e) => e.code.clone(),
+                _ => String::new(),
+            };
+            let plan_failed = !rejected_aborted
+                && (resp_code.starts_with("42")
+                    || (matches!(classify(&parsed.sql), SessionCmd::Other) && {
+                        let hint_source: &[Option<u32>] = if parsed.param_types.is_empty() {
+                            &parsed.param_oids
+                        } else {
+                            &parsed.param_types
+                        };
+                        self.inner
+                            .engine
+                            .prepare_typed(&parsed.sql, hint_source)
+                            .is_err()
+                    }));
+            if plan_failed {
+                let portal_name = portal.name.clone();
+                client.portal_store().rm_portal(&portal_name);
+                if portal_name == pgwire::api::DEFAULT_NAME
+                    && portal.statement.id == pgwire::api::DEFAULT_NAME
+                {
+                    client
+                        .portal_store()
+                        .rm_statement(pgwire::api::DEFAULT_NAME);
+                }
             }
         }
         Ok(resp)

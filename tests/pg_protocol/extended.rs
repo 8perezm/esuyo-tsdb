@@ -1755,6 +1755,252 @@ async fn unnamed_describe_aborted_and_no_tx_warnings_670() {
     handle.shutdown().await;
 }
 
+/// #670 round 2 (review F1/F2, PostgreSQL 18.7 measured): an
+/// Execute rejected 25P02 in an already-aborted block keeps
+/// its portal and statement; a failed unnamed portal bound
+/// from a NAMED statement does not destroy the unrelated
+/// unnamed statement; and a Bind in an error-aborted pipeline
+/// creates no portal at all.
+#[tokio::test(flavor = "multi_thread")]
+async fn unnamed_execute_in_aborted_keeps_portal_670r2() {
+    let (addr, handle) = start_server(seeded_engine(), AuthMode::Trust, None).await;
+    let mut observer = connect_ok(addr, "esuyo", None).await;
+    observer_exec(&mut observer, "CREATE TABLE t670r2 (id LONG)").await;
+
+    async fn ext_execute_only(stream: &mut TcpStream, portal: &str) -> Vec<(u8, Vec<u8>)> {
+        let mut wire = execute_msg(portal, 0);
+        wire.extend(sync_msg());
+        stream.write_all(&wire).await.expect("write execute");
+        read_until_ready(stream).await
+    }
+    async fn abort_via_named_bad(stream: &mut TcpStream) {
+        ext_parse_named(stream, "bad670r2", "SELECT * FROM t670r2_nope").await;
+        let out = ext_bind_execute_named(stream, "pbad670r2", "bad670r2").await;
+        assert!(error_code(&out).is_some(), "abort cycle: {out:?}");
+        assert_eq!(ready_status(&out), Some(b'E'), "{out:?}");
+    }
+
+    // F1 SELECT shape: Execute in the aborted block answers
+    // 25P02 and keeps both unnamed objects (before: 34000/26000).
+    {
+        let (mut stream, _) = raw_connect(addr, "esuyo").await;
+        assert_eq!(
+            tx_outcome(&ext_cycle(&mut stream, "BEGIN").await),
+            tx_ok(b'T', "BEGIN")
+        );
+        ext_parse_named(&mut stream, "", "SELECT id FROM t670r2").await;
+        ext_bind_only(&mut stream, "", "").await;
+        abort_via_named_bad(&mut stream).await;
+        let msgs = ext_execute_only(&mut stream, "").await;
+        assert_eq!(
+            error_code(&msgs).as_deref(),
+            Some("25P02"),
+            "exec: {msgs:?}"
+        );
+        assert_eq!(ready_status(&msgs), Some(b'E'));
+        let msgs = ext_describe_portal(&mut stream, "").await;
+        assert_eq!(
+            error_code(&msgs).as_deref(),
+            Some("25P02"),
+            "portal kept after aborted execute: {msgs:?}"
+        );
+        let msgs = ext_describe_stmt(&mut stream, "").await;
+        assert_eq!(
+            error_code(&msgs).as_deref(),
+            Some("25P02"),
+            "statement kept after aborted execute: {msgs:?}"
+        );
+        assert_eq!(
+            tx_outcome(&ext_cycle(&mut stream, "ROLLBACK").await),
+            tx_ok(b'I', "ROLLBACK")
+        );
+    }
+
+    // F1 INSERT shape: same, with NoData describes after.
+    {
+        let (mut stream, _) = raw_connect(addr, "esuyo").await;
+        assert_eq!(
+            tx_outcome(&ext_cycle(&mut stream, "BEGIN").await),
+            tx_ok(b'T', "BEGIN")
+        );
+        ext_parse_named(&mut stream, "", "INSERT INTO t670r2 VALUES (1)").await;
+        ext_bind_only(&mut stream, "", "").await;
+        abort_via_named_bad(&mut stream).await;
+        let msgs = ext_execute_only(&mut stream, "").await;
+        assert_eq!(
+            error_code(&msgs).as_deref(),
+            Some("25P02"),
+            "exec: {msgs:?}"
+        );
+        let msgs = ext_describe_portal(&mut stream, "").await;
+        assert_eq!(count_kind(&msgs, b'n'), 1, "portal kept, NoData: {msgs:?}");
+        assert!(error_code(&msgs).is_none(), "{msgs:?}");
+        let msgs = ext_describe_stmt(&mut stream, "").await;
+        assert_eq!(
+            count_kind(&msgs, b'n'),
+            1,
+            "statement kept, NoData: {msgs:?}"
+        );
+        assert!(error_code(&msgs).is_none(), "{msgs:?}");
+        assert_eq!(
+            tx_outcome(&ext_cycle(&mut stream, "ROLLBACK").await),
+            tx_ok(b'I', "ROLLBACK")
+        );
+    }
+
+    // L2d: an unnamed portal bound from a NAMED statement
+    // fails; the unrelated unnamed statement survives.
+    {
+        let (mut stream, _) = raw_connect(addr, "esuyo").await;
+        assert_eq!(
+            tx_outcome(&ext_cycle(&mut stream, "BEGIN").await),
+            tx_ok(b'T', "BEGIN")
+        );
+        ext_parse_named(&mut stream, "", "INSERT INTO t670r2 VALUES (2)").await;
+        ext_parse_named(&mut stream, "n670r2", "INSERT INTO t670r2_nope VALUES (1)").await;
+        let out = ext_bind_execute_named(&mut stream, "", "n670r2").await;
+        assert!(
+            error_code(&out).is_some(),
+            "named-stmt execute fails: {out:?}"
+        );
+        assert_eq!(ready_status(&out), Some(b'E'));
+        let msgs = ext_describe_stmt(&mut stream, "").await;
+        assert_eq!(
+            count_kind(&msgs, b'n'),
+            1,
+            "unrelated unnamed statement survives: {msgs:?}"
+        );
+        assert!(error_code(&msgs).is_none(), "{msgs:?}");
+        let msgs = ext_describe_portal(&mut stream, "").await;
+        assert_eq!(
+            error_code(&msgs).as_deref(),
+            Some("34000"),
+            "failed portal itself is gone: {msgs:?}"
+        );
+        assert_eq!(
+            tx_outcome(&ext_cycle(&mut stream, "ROLLBACK").await),
+            tx_ok(b'I', "ROLLBACK")
+        );
+    }
+
+    // F2: a Bind pipelined after an error in the same pipeline
+    // creates no portal (PG consumes it silently until Sync).
+    // BEGIN goes over the simple protocol here, as in the PG
+    // probe — an extended BEGIN would itself leave an unnamed
+    // portal bound in the block.
+    {
+        let (mut stream, _) = raw_connect(addr, "esuyo").await;
+        assert_eq!(
+            tx_outcome(&raw_simple(&mut stream, "BEGIN").await),
+            tx_ok(b'T', "BEGIN")
+        );
+        ext_parse_named(&mut stream, "ok670r2", "SELECT id FROM t670r2").await;
+        let mut wire = parse_msg("bad670r2", "SELECT * FROM t670r2_nope", &[]);
+        wire.extend(bind_msg("pbad670r2", "bad670r2", &[], &[], &[]));
+        wire.extend(execute_msg("pbad670r2", 0));
+        wire.extend(bind_msg("", "ok670r2", &[], &[], &[]));
+        wire.extend(execute_msg("", 0));
+        wire.extend(sync_msg());
+        stream.write_all(&wire).await.expect("write pipeline");
+        let msgs = read_until_ready(&mut stream).await;
+        let kinds: Vec<u8> = msgs.iter().map(|(k, _)| *k).collect();
+        assert_eq!(
+            kinds,
+            vec![b'1', b'2', b'E', b'Z'],
+            "skipped bind/execute silent in pipeline: {msgs:?}"
+        );
+        assert_eq!(ready_status(&msgs), Some(b'E'));
+        let msgs = ext_describe_portal(&mut stream, "").await;
+        assert_eq!(
+            error_code(&msgs).as_deref(),
+            Some("34000"),
+            "no portal from skipped bind: {msgs:?}"
+        );
+        assert_eq!(
+            tx_outcome(&ext_cycle(&mut stream, "ROLLBACK").await),
+            tx_ok(b'I', "ROLLBACK")
+        );
+    }
+
+    // Runtime-error shapes keep portal + statement (PG 18.7
+    // probe5): division by zero at Execute is not a plan
+    // failure, so both survive; only plan failures destroy.
+    {
+        observer_exec(&mut observer, "CREATE TABLE t670r2b (id LONG)").await;
+        observer_exec(&mut observer, "INSERT INTO t670r2b VALUES (2)").await;
+        observer_exec(&mut observer, "INSERT INTO t670r2b VALUES (1)").await;
+        let (mut stream, _) = raw_connect(addr, "esuyo").await;
+        assert_eq!(
+            tx_outcome(&ext_cycle(&mut stream, "BEGIN").await),
+            tx_ok(b'T', "BEGIN")
+        );
+        // Unnamed-from-unnamed runtime failure.
+        ext_parse_named(
+            &mut stream,
+            "",
+            "SELECT 1/(id-1) FROM t670r2b ORDER BY id DESC",
+        )
+        .await;
+        let out = ext_bind_execute_named(&mut stream, "", "").await;
+        assert!(error_code(&out).is_some(), "runtime div0: {out:?}");
+        assert_eq!(ready_status(&out), Some(b'E'));
+        let msgs = ext_describe_portal(&mut stream, "").await;
+        assert_eq!(
+            error_code(&msgs).as_deref(),
+            Some("25P02"),
+            "portal kept after runtime error: {msgs:?}"
+        );
+        let msgs = ext_describe_stmt(&mut stream, "").await;
+        assert_eq!(
+            error_code(&msgs).as_deref(),
+            Some("25P02"),
+            "statement kept after runtime error: {msgs:?}"
+        );
+        assert_eq!(
+            tx_outcome(&ext_cycle(&mut stream, "ROLLBACK").await),
+            tx_ok(b'I', "ROLLBACK")
+        );
+
+        // Unnamed portal bound from a NAMED statement, runtime
+        // failure: portal kept (SELECT-shaped -> 25P02) and the
+        // unrelated unnamed INSERT statement kept (NoData).
+        let (mut stream, _) = raw_connect(addr, "esuyo").await;
+        assert_eq!(
+            tx_outcome(&ext_cycle(&mut stream, "BEGIN").await),
+            tx_ok(b'T', "BEGIN")
+        );
+        ext_parse_named(&mut stream, "", "INSERT INTO t670r2 VALUES (9)").await;
+        ext_parse_named(
+            &mut stream,
+            "n670r2rt",
+            "SELECT 1/(id-1) FROM t670r2b ORDER BY id DESC",
+        )
+        .await;
+        let out = ext_bind_execute_named(&mut stream, "", "n670r2rt").await;
+        assert!(error_code(&out).is_some(), "named runtime fails: {out:?}");
+        assert_eq!(ready_status(&out), Some(b'E'));
+        let msgs = ext_describe_portal(&mut stream, "").await;
+        assert_eq!(
+            error_code(&msgs).as_deref(),
+            Some("25P02"),
+            "portal kept after named-stmt runtime error: {msgs:?}"
+        );
+        let msgs = ext_describe_stmt(&mut stream, "").await;
+        assert_eq!(
+            count_kind(&msgs, b'n'),
+            1,
+            "unrelated unnamed statement kept: {msgs:?}"
+        );
+        assert!(error_code(&msgs).is_none(), "{msgs:?}");
+        assert_eq!(
+            tx_outcome(&ext_cycle(&mut stream, "ROLLBACK").await),
+            tx_ok(b'I', "ROLLBACK")
+        );
+    }
+
+    handle.shutdown().await;
+}
+
 // ---------------------------------------------------------------------------
 // Round 3 (#632/#633, review 2 NO-GO): the single lifetime rule,
 // measured against PostgreSQL 18.7 — portals/cursors are owned

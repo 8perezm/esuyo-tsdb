@@ -4485,6 +4485,83 @@ async fn pgabort_670_describe_and_no_tx_warning_through_gateway() {
     let msgs = raw.roundtrip(&[query_frame("ROLLBACK")]).await;
     assert!(error_code(&msgs).is_none(), "rollback2: {msgs:?}");
 
+    // Round 2 F1 through the gateway: Execute in the aborted
+    // block answers 25P02 and keeps portal + statement.
+    let msgs = raw.roundtrip(&[query_frame("BEGIN")]).await;
+    assert!(error_code(&msgs).is_none(), "begin3: {msgs:?}");
+    let msgs = raw
+        .roundtrip(&[parse_frame("", "SELECT 1", &[]), sync_frame()])
+        .await;
+    assert!(error_code(&msgs).is_none(), "parse3: {msgs:?}");
+    let msgs = raw
+        .roundtrip(&[bind_frame("", "", &[], &[], &[]), sync_frame()])
+        .await;
+    assert!(error_code(&msgs).is_none(), "bind3: {msgs:?}");
+    let msgs = raw
+        .roundtrip(&[
+            parse_frame("bad672", "SELECT * FROM missing_gw_670", &[]),
+            bind_frame("pbad672", "bad672", &[], &[], &[]),
+            execute_frame("pbad672", 0),
+            sync_frame(),
+        ])
+        .await;
+    assert!(error_code(&msgs).is_some(), "abort3: {msgs:?}");
+    let msgs = raw.roundtrip(&[execute_frame("", 0), sync_frame()]).await;
+    assert_eq!(
+        error_code(&msgs).as_deref(),
+        Some("25P02"),
+        "exec aborted: {msgs:?}"
+    );
+    let msgs = raw
+        .roundtrip(&[describe_frame(b'P', ""), sync_frame()])
+        .await;
+    assert_eq!(
+        error_code(&msgs).as_deref(),
+        Some("25P02"),
+        "portal kept after aborted execute: {msgs:?}"
+    );
+    let msgs = raw
+        .roundtrip(&[describe_frame(b'S', ""), sync_frame()])
+        .await;
+    assert_eq!(
+        error_code(&msgs).as_deref(),
+        Some("25P02"),
+        "statement kept after aborted execute: {msgs:?}"
+    );
+    let msgs = raw.roundtrip(&[query_frame("ROLLBACK")]).await;
+    assert!(error_code(&msgs).is_none(), "rollback3: {msgs:?}");
+
+    // Round 2 F2 through the gateway: a Bind pipelined after
+    // an error in the same pipeline creates no portal.
+    let msgs = raw.roundtrip(&[query_frame("BEGIN")]).await;
+    assert!(error_code(&msgs).is_none(), "begin4: {msgs:?}");
+    let msgs = raw
+        .roundtrip(&[parse_frame("ok672", "SELECT 1", &[]), sync_frame()])
+        .await;
+    assert!(error_code(&msgs).is_none(), "parse4: {msgs:?}");
+    let msgs = raw
+        .roundtrip(&[
+            parse_frame("bad673", "SELECT * FROM missing_gw_670", &[]),
+            bind_frame("pbad673", "bad673", &[], &[], &[]),
+            execute_frame("pbad673", 0),
+            bind_frame("", "ok672", &[], &[], &[]),
+            execute_frame("", 0),
+            sync_frame(),
+        ])
+        .await;
+    assert!(error_code(&msgs).is_some(), "pipeline4: {msgs:?}");
+    assert_eq!(ready_byte(&msgs), Some(b'E'), "{msgs:?}");
+    let msgs = raw
+        .roundtrip(&[describe_frame(b'P', ""), sync_frame()])
+        .await;
+    assert_eq!(
+        error_code(&msgs).as_deref(),
+        Some("34000"),
+        "no portal from skipped bind: {msgs:?}"
+    );
+    let msgs = raw.roundtrip(&[query_frame("ROLLBACK")]).await;
+    assert!(error_code(&msgs).is_none(), "rollback4: {msgs:?}");
+
     gw.shutdown().await;
     cluster.proxy.shutdown().await;
 }
