@@ -21,6 +21,15 @@
 //! caller over them and is unit-tested against temporary repositories
 //! built by the tests themselves. Callers must trim CR/LF everywhere:
 //! `git` output and `.git` files may carry CRLF on Windows.
+//!
+//! One explicit override sits above all of that: when the environment
+//! variable `ESUYO_RELEASE_VERSION` holds a plain `X.Y.Z` version it
+//! is reported verbatim. Container builds set it that way (the Docker
+//! build context carries no `.git`, so git cannot describe the build
+//! there, and the `Cargo.toml` fallback would misreport a release);
+//! the release workflow passes the same version it tags. An empty or
+//! unparsable value is ignored (with a warning) and the computation
+//! below runs as before — the build never fails for version reasons.
 
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -132,6 +141,20 @@ fn compute_version(fallback: &str, describe: Option<&str>, dirty: bool) -> Strin
         return format_version(&d, dirty);
     }
     fallback.trim().to_string()
+}
+
+/// The explicit `ESUYO_RELEASE_VERSION` override: `Some("X.Y.Z")`
+/// only when the value (trimmed) parses as a plain release tag.
+/// Empty, unset and unparsable values are `None` (ignored), so a
+/// stray or mistyped variable can only lose the override, never
+/// invent a version. Returned verbatim (trimmed, no leading zeroes
+/// survive `parse_version_tag`, so the string is already canonical).
+fn release_version_override(value: Option<&str>) -> Option<String> {
+    let v = value?.trim();
+    if v.is_empty() {
+        return None;
+    }
+    parse_version_tag(v).map(|(major, minor, patch)| format!("{major}.{minor}.{patch}"))
 }
 
 struct Computed {
@@ -349,7 +372,30 @@ fn main() {
         }
     }
 
-    let computed = compute_for_dir(&manifest, &fallback);
+    // The explicit release override (container/release builds without
+    // usable git metadata) wins over git and over the fallback; a
+    // set-but-unparsable value only adds a warning and falls through.
+    println!("cargo:rerun-if-env-changed=ESUYO_RELEASE_VERSION");
+    let raw_override = std::env::var("ESUYO_RELEASE_VERSION").ok();
+    let computed = if let Some(version) = release_version_override(raw_override.as_deref()) {
+        Computed {
+            version,
+            warning: None,
+        }
+    } else {
+        let mut c = compute_for_dir(&manifest, &fallback);
+        if let Some(raw) = raw_override.as_deref().filter(|s| !s.trim().is_empty()) {
+            let w = format!(
+                "ESUYO_RELEASE_VERSION {:?} is not a plain X.Y.Z version; ignoring it",
+                raw.trim()
+            );
+            c.warning = Some(match c.warning {
+                Some(prev) => format!("{w}; {prev}"),
+                None => w,
+            });
+        }
+        c
+    };
     if let Some(w) = &computed.warning {
         println!("cargo:warning={w}");
     }
@@ -434,6 +480,28 @@ mod tests {
             "",
         ] {
             assert_eq!(parse_describe(s), None, "describe {s:?} must not parse");
+        }
+    }
+
+    #[test]
+    fn release_version_override_cases() {
+        assert_eq!(
+            release_version_override(Some("1.2.3")).as_deref(),
+            Some("1.2.3")
+        );
+        assert_eq!(
+            release_version_override(Some(" 10.20.30\r\n")).as_deref(),
+            Some("10.20.30")
+        );
+        assert_eq!(release_version_override(Some("")), None);
+        assert_eq!(release_version_override(Some("   ")), None);
+        assert_eq!(release_version_override(None), None);
+        for bad in ["v1.2.3", "1.2", "1.2.3.4", "01.2.3", "1.2.3-rc1", "latest"] {
+            assert_eq!(
+                release_version_override(Some(bad)),
+                None,
+                "override {bad:?} must be ignored"
+            );
         }
     }
 
