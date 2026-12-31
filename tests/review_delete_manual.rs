@@ -67,16 +67,34 @@ fn px_values(engine: &Engine) -> Vec<f64> {
 /// Simulate `apply_delete_commit` landing on this node while the paused
 /// DELETE is mid-scan: write `.del-<new_txid>.bm` (bits for rows 0 and
 /// 2) and flip `.deleted` to name it, preserving every other pointer
-/// field (gen/layout/snapshot_end) exactly as the apply path does.
+/// field (gen/layout/snapshot_end) exactly as the apply path does, but
+/// with txid and `seq` bumped so the intervening pointer orders after
+/// the baseline one under both the txid identity recheck and the #676
+/// record-seq rule.
 fn write_intervening_pointer(part_root: &Path) -> u64 {
     let pointer_path = part_root.join(".deleted");
     let text = std::fs::read_to_string(&pointer_path).expect("read .deleted");
     let f: Vec<&str> = text.split_whitespace().collect();
     // v1 <txid> <gen> <epoch> <body_rows> <parted_crc> <dict_crc>
     //    <snapshot_end> <deleted_count> <bitmap_len> <crc32c>
-    assert_eq!(f.len(), 11, "pointer line fields: {text:?}");
+    //    [codec_crc] [seq=<record_seq>]   (#676 trailing field)
+    assert!(
+        f.len() == 11 || f.len() == 12,
+        "pointer line fields: {text:?}"
+    );
     let old_txid: u64 = f[1].parse().expect("txid");
     let new_txid = old_txid + 777_000;
+    // The intervening commit landed after the baseline record, so under
+    // the #676 seq rule its pointer must order strictly after the
+    // baseline pointer: carry the baseline record_seq + 1. (A legacy
+    // 11-field baseline has no seq and parses as 0; +1 still orders
+    // after it.)
+    let old_seq: u64 = f[11..]
+        .iter()
+        .find_map(|t| t.strip_prefix("seq="))
+        .map(|v| v.parse().expect("seq field"))
+        .unwrap_or(0);
+    let new_seq = old_seq + 1;
     // Rows 0 (px 10) and 2 (px 30), LSB-first, snapshot_end = 4.
     let bitmap = [0b0000_0101u8];
     assert_eq!(
@@ -87,7 +105,7 @@ fn write_intervening_pointer(part_root: &Path) -> u64 {
     std::fs::write(part_root.join(format!(".del-{new_txid}.bm")), bitmap)
         .expect("write intervening bitmap");
     let line = format!(
-        "v1 {} {} {} {} {} {} {} {} {} {:08x}\n",
+        "v1 {} {} {} {} {} {} {} {} {} {:08x} seq={}\n",
         new_txid,
         f[2],
         f[3],
@@ -97,7 +115,8 @@ fn write_intervening_pointer(part_root: &Path) -> u64 {
         f[7], // snapshot_end
         2,    // deleted_count: rows 0 and 2
         bitmap.len(),
-        esuyo_tsdb::ops::crc32c(&bitmap)
+        esuyo_tsdb::ops::crc32c(&bitmap),
+        new_seq
     );
     let tmp = part_root.join(".deleted.tmp");
     std::fs::write(&tmp, line).expect("write .deleted.tmp");
