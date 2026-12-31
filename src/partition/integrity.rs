@@ -456,6 +456,15 @@ pub(crate) fn body_content_crc(
 /// Column-checksum sidecar file inside a partition storage directory.
 pub const CHECKSUMS_FILE: &str = ".checksums";
 
+/// Name of the retired REPAIR intent marker (#586): earlier builds
+/// wrote it into a generation directory while a fill was in flight
+/// and treated its mere presence as licence to retire a diverged
+/// strict manifest. No current code writes or honours it — a
+/// leftover or planted file is inert — but backups and snapshots
+/// still skip the name so the stray file is never carried into a
+/// restored or replicated tree.
+pub const REPAIR_INTENT_FILE: &str = ".repair-intent";
+
 /// Startup-heal provenance marker (round-2 F3, bounded in
 /// round 3): one line per healed partition,
 /// `<table>\t<date>\t<floor_seq>\t<proven_end>`. The Raft startup

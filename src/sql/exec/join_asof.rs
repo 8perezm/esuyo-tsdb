@@ -1,30 +1,20 @@
 use super::*;
 
 /// One ORDER BY key in transformed (ascending) RANGE-frame space:
-/// `DESC` keys are negated, NULL keys become the infinity sentinel at
-/// the end the window ORDER BY places them, and PRECEDING/FOLLOWING
-/// offsets are then simply `-`/`+` (PostgreSQL semantics, including
-/// duplicate keys — peers fall inside the same value interval).
+/// `DESC` keys are negated, and PRECEDING/FOLLOWING offsets are then
+/// simply `-`/`+` (PostgreSQL semantics, including duplicate keys —
+/// peers fall inside the same value interval). NULL and NaN keys are
+/// not represented here; the window frame code wraps this value key
+/// in its own class ordering (`FrameKey` in `window.rs`, #21).
 #[derive(Clone, Copy)]
 pub(super) enum RangeKey {
-    NegInf,
     I(i128),
     F(f64),
-    PosInf,
 }
 
 impl RangeKey {
     pub(super) fn cmp_key(self, other: RangeKey) -> std::cmp::Ordering {
         use std::cmp::Ordering;
-        let rank = |k: RangeKey| match k {
-            RangeKey::NegInf => 0u8,
-            RangeKey::I(_) | RangeKey::F(_) => 1,
-            RangeKey::PosInf => 2,
-        };
-        let (ra, rb) = (rank(self), rank(other));
-        if ra != rb {
-            return ra.cmp(&rb);
-        }
         match (self, other) {
             (RangeKey::I(a), RangeKey::I(b)) => a.cmp(&b),
             (RangeKey::F(a), RangeKey::F(b)) => a.partial_cmp(&b).unwrap_or(Ordering::Equal),
@@ -37,7 +27,6 @@ impl RangeKey {
             (RangeKey::F(a), RangeKey::I(b)) => {
                 a.partial_cmp(&(b as f64)).unwrap_or(Ordering::Equal)
             }
-            _ => Ordering::Equal,
         }
     }
 
@@ -45,7 +34,6 @@ impl RangeKey {
         match self {
             RangeKey::I(v) => RangeKey::I(v.saturating_add(d)),
             RangeKey::F(v) => RangeKey::F(v + d as f64),
-            other => other,
         }
     }
 
@@ -53,7 +41,6 @@ impl RangeKey {
         match self {
             RangeKey::I(v) => RangeKey::I(v.saturating_sub(d)),
             RangeKey::F(v) => RangeKey::F(v - d as f64),
-            other => other,
         }
     }
 
@@ -61,7 +48,6 @@ impl RangeKey {
         match self {
             RangeKey::F(v) => RangeKey::F(v + d),
             RangeKey::I(v) => RangeKey::F(v as f64 + d),
-            other => other,
         }
     }
 
@@ -69,7 +55,6 @@ impl RangeKey {
         match self {
             RangeKey::F(v) => RangeKey::F(v - d),
             RangeKey::I(v) => RangeKey::F(v as f64 - d),
-            other => other,
         }
     }
 }

@@ -878,6 +878,144 @@ async fn session_set_visible_on_any_backend() {
     cluster.proxy.shutdown().await;
 }
 
+/// #681: the gateway must remember a session SET only once a backend
+/// has accepted it — never for a SET that failed, was rolled back,
+/// was transaction-local (`SET LOCAL`), or was only ever Parsed and
+/// never executed. Pre-fix `plan_batch` recorded the SET before the
+/// batch ran, so the dead value was replayed onto the replicas and
+/// a later SHOW read-routed there returned it. Every SHOW round
+/// below asserts the value on EVERY backend (60 eventual rounds
+/// after forcing backend connections onto both replicas), so one
+/// poisoned replica fails the test.
+#[tokio::test(flavor = "multi_thread")]
+async fn gateway_failed_rolled_back_and_unexecuted_sets_are_not_replayed_681() {
+    let cluster = Cluster3::start().await;
+    let gw = start(gw_config(&cluster, AuthMode::Trust, None, 1000))
+        .await
+        .expect("gateway");
+    let addr = gw.local_addr();
+    let mut raw = RawClient::connect(addr).await;
+
+    async fn q_ok(raw: &mut RawClient, sql: &str) {
+        let msgs = raw.roundtrip(&[query_frame(sql)]).await;
+        assert!(error_code(&msgs).is_none(), "{sql}: {msgs:?}");
+    }
+    async fn show_app_all(raw: &mut RawClient, expect: &str, rounds: usize) {
+        for i in 0..rounds {
+            let msgs = raw.roundtrip(&[query_frame("SHOW application_name")]).await;
+            assert!(error_code(&msgs).is_none(), "SHOW round {i}: {msgs:?}");
+            let rows = data_rows(&msgs);
+            assert_eq!(
+                rows[0][0].as_deref(),
+                Some(expect),
+                "SHOW application_name round {i} must be {expect:?} on every backend"
+            );
+        }
+    }
+
+    q_ok(&mut raw, "CREATE TABLE trades (ts TIMESTAMP, n LONG)").await;
+    raw_set_consistency(&mut raw, "eventual").await;
+    // Force backend connections onto BOTH replicas before any SET
+    // under test, so a wrongly recorded value is synced onto the
+    // already-connected replicas by the next SHOW.
+    for _ in 0..80 {
+        let msgs = raw
+            .roundtrip(&[query_frame("SELECT COUNT(*) FROM trades")])
+            .await;
+        assert!(error_code(&msgs).is_none(), "seed read: {msgs:?}");
+    }
+    let infos = gw.cluster.snapshot().await;
+    let reads_of =
+        |idx: usize| -> u64 { infos.iter().filter(|i| i.idx == idx).map(|i| i.reads).sum() };
+    assert!(reads_of(1) > 0, "r1 never served a read: {infos:?}");
+    assert!(reads_of(2) > 0, "r2 never served a read: {infos:?}");
+
+    // Baseline session value, visible on every backend.
+    q_ok(&mut raw, "SET application_name = 'base681'").await;
+    show_app_all(&mut raw, "base681", 60).await;
+
+    // Rolled-back SET: executed inside a transaction that is rolled
+    // back must never become session state.
+    q_ok(&mut raw, "BEGIN").await;
+    q_ok(&mut raw, "SET application_name = 'rolledback681'").await;
+    q_ok(&mut raw, "ROLLBACK").await;
+    show_app_all(&mut raw, "base681", 60).await;
+
+    // SET LOCAL inside a transaction applies there only; after
+    // COMMIT the session value is the baseline again. SET LOCAL
+    // outside a transaction is a no-op (warning only).
+    q_ok(&mut raw, "BEGIN").await;
+    q_ok(&mut raw, "SET LOCAL application_name = 'local681'").await;
+    let msgs = raw.roundtrip(&[query_frame("SHOW application_name")]).await;
+    assert!(error_code(&msgs).is_none(), "in-tx SHOW: {msgs:?}");
+    assert_eq!(
+        data_rows(&msgs)[0][0].as_deref(),
+        Some("local681"),
+        "SET LOCAL must apply inside its transaction"
+    );
+    q_ok(&mut raw, "COMMIT").await;
+    show_app_all(&mut raw, "base681", 60).await;
+    let msgs = raw
+        .roundtrip(&[query_frame("SET LOCAL application_name = 'outside681'")])
+        .await;
+    assert!(
+        error_code(&msgs).is_none(),
+        "SET LOCAL outside tx: {msgs:?}"
+    );
+    show_app_all(&mut raw, "base681", 60).await;
+
+    // A SET attempted in an aborted transaction (rejected with
+    // 25P02, or accepted-and-rolled-back with ROLLBACK below) must
+    // not survive the rollback on any backend.
+    q_ok(&mut raw, "BEGIN").await;
+    let msgs = raw
+        .roundtrip(&[query_frame("SELECT * FROM nosuchtable681")])
+        .await;
+    assert!(
+        error_code(&msgs).is_some(),
+        "setup error expected: {msgs:?}"
+    );
+    let _ = raw
+        .roundtrip(&[query_frame("SET application_name = 'aborted681'")])
+        .await;
+    q_ok(&mut raw, "ROLLBACK").await;
+    show_app_all(&mut raw, "base681", 60).await;
+
+    // A SET that is only Parsed (never Bind/Execute) never ran:
+    // recording it at Parse time replays a value the client never
+    // set.
+    let msgs = raw
+        .roundtrip(&[
+            parse_frame("s681", "SET application_name = 'parsed681'", &[]),
+            sync_frame(),
+        ])
+        .await;
+    assert!(error_code(&msgs).is_none(), "parse-only SET: {msgs:?}");
+    show_app_all(&mut raw, "base681", 60).await;
+
+    // A plainly failing SET (unknown parameter) errors and changes
+    // nothing on any backend.
+    let msgs = raw
+        .roundtrip(&[query_frame("SET nosuchparam681 = 'x'")])
+        .await;
+    assert_eq!(
+        error_code(&msgs).as_deref(),
+        Some("42704"),
+        "unknown-parameter SET must fail: {msgs:?}"
+    );
+    show_app_all(&mut raw, "base681", 60).await;
+
+    // Positive control: a SET inside a transaction that COMMITs is
+    // session state afterwards, on every backend.
+    q_ok(&mut raw, "BEGIN").await;
+    q_ok(&mut raw, "SET application_name = 'committed681'").await;
+    q_ok(&mut raw, "COMMIT").await;
+    show_app_all(&mut raw, "committed681", 60).await;
+
+    gw.shutdown().await;
+    cluster.proxy.shutdown().await;
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn ryw_paused_replica_eventual_staleness_and_hints() {
     let cluster = Cluster3::start().await;

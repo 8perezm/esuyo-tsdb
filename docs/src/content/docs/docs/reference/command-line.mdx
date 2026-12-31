@@ -45,7 +45,7 @@ A session can change the last three timeouts with `SET`.
 
 ### Memory
 
-See [Memory limits](/docs/run/memory-limits/).
+See [Memory limits](/tsdb/docs/run/memory-limits/).
 
 | Flag | Default | Meaning |
 |---|---|---|
@@ -63,12 +63,12 @@ See [Memory limits](/docs/run/memory-limits/).
 
 The copy folder must be separate from the data folder. Both conditions apply
 to a server-side `COPY`: the folder is named here, and the session's current
-role is a superuser. See [Copy](/docs/write/copy/) and
-[Users and privileges](/docs/run/users-and-privileges/).
+role is a superuser. See [Copy](/tsdb/docs/write/copy/) and
+[Users and privileges](/tsdb/docs/run/users-and-privileges/).
 
 ### Durability and the write-ahead log
 
-See [Durability](/docs/run/durability/).
+See [Durability](/tsdb/docs/run/durability/).
 
 | Flag | Default | Meaning |
 |---|---|---|
@@ -84,7 +84,7 @@ the log is trimmed only up to what a snapshot covers.
 
 ### Replication
 
-See [Replication](/docs/run/replication/).
+See [Replication](/tsdb/docs/run/replication/).
 
 | Flag | Default | Meaning |
 |---|---|---|
@@ -100,7 +100,7 @@ See [Replication](/docs/run/replication/).
 ### Automatic failover
 
 These turn on Raft mode. See
-[Automatic failover](/docs/run/automatic-failover/).
+[Automatic failover](/tsdb/docs/run/automatic-failover/).
 
 | Flag | Default | Meaning |
 |---|---|---|
@@ -117,7 +117,7 @@ In Raft mode, leave out `--role`, `--follow` and `--ack-mode`.
 
 ### Storage tiers
 
-See [Storage tiers](/docs/run/storage-tiers/).
+See [Storage tiers](/tsdb/docs/run/storage-tiers/).
 
 | Flag | Default | Meaning |
 |---|---|---|
@@ -127,7 +127,7 @@ See [Storage tiers](/docs/run/storage-tiers/).
 
 ### Monitoring
 
-See [Health and metrics](/docs/run/health-and-metrics/).
+See [Health and metrics](/tsdb/docs/run/health-and-metrics/).
 
 | Flag | Default | Meaning |
 |---|---|---|
@@ -153,7 +153,7 @@ Commands that change the cluster need the secret.
 | `add-node <id>=<addr>`, `remove-node <id>` | change the members (Raft) |
 
 These work on folders. See
-[Backup and restore](/docs/run/backup-and-restore/).
+[Backup and restore](/tsdb/docs/run/backup-and-restore/).
 
 | Command | Meaning |
 |---|---|
@@ -166,7 +166,7 @@ These work on folders. See
 
 ## esuyo-gateway
 
-See [Gateway](/docs/run/gateway/).
+See [Gateway](/tsdb/docs/run/gateway/).
 
 ```sh
 ./target/release/esuyo-gateway --listen 127.0.0.1:6432 \

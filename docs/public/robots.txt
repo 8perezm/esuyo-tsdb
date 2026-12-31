@@ -1,4 +1,4 @@
 User-agent: *
 Allow: /
 
-Sitemap: https://tsdb.esuyo.com/sitemap-index.xml
+Sitemap: https://esuyo.com/tsdb/sitemap-index.xml

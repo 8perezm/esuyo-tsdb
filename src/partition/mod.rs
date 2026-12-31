@@ -144,6 +144,7 @@ pub use self::integrity::CHECKSUMS_FILE;
 pub(crate) use self::integrity::CHECKSUMS_HEADER;
 #[cfg(test)]
 pub use self::integrity::HEAL_PROOF_FILE;
+pub use self::integrity::REPAIR_INTENT_FILE;
 pub(crate) use self::journal::journal_append_record;
 pub(crate) use self::journal::journal_encode_begin;
 pub(crate) use self::journal::journal_encode_commit;
@@ -245,6 +246,8 @@ pub(crate) use self::overlay::publish_staged_deleted_bitmap;
 pub(crate) use self::overlay::publish_staged_updated_patch_file;
 #[cfg(test)]
 pub(crate) use self::overlay::read_deleted_bitmap;
+pub(crate) use self::overlay::remove_deleted_bitmap_if_unreferenced;
+pub(crate) use self::overlay::remove_updated_patch_if_unreferenced;
 pub(crate) use self::overlay::rename_staged_deleted_bitmap;
 pub(crate) use self::overlay::rename_staged_updated_patch_file;
 pub(crate) use self::overlay::stage_deleted_bitmap;

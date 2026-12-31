@@ -662,13 +662,15 @@ pub(crate) fn extract_from_text(text: &str, path: &[PathStep]) -> Result<Option<
 }
 
 /// PostgreSQL `?` existence: top-level object key (last duplicate
-/// wins, matching jsonb storage) or string array element.
+/// wins, matching jsonb storage), string array element, or — for a
+/// scalar string document — equality with the string itself.
 pub(crate) fn jsonb_exists_key(root: &JVal, key: &str) -> bool {
     match root {
         JVal::Object(members) => members.iter().rev().any(|(k, _)| k == key),
         JVal::Array(items) => items
             .iter()
             .any(|it| matches!(it, JVal::String(s) if s == key)),
+        JVal::String(s) => s == key,
         _ => false,
     }
 }

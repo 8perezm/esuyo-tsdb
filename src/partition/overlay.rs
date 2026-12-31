@@ -447,6 +447,12 @@ pub struct DeletedPointer {
     pub bitmap_len: u64,
     /// CRC-32C of the bitmap bytes (0 when `bitmap_len == 0`).
     pub crc32c: u32,
+    /// Log position (`record_seq`) of the commit that produced this
+    /// pointer (#676): ordering between successive overlay commits
+    /// is by log position, never by txid (`new_tx_id` is seeded per
+    /// process, so txids are not ordered across restarts/leaders).
+    /// 0 = unknown (standalone executor writes, legacy lines).
+    pub seq: u64,
 }
 
 #[allow(dead_code)] // see above
@@ -468,6 +474,7 @@ impl DeletedPointer {
             deleted_count: bitmap.popcount() as u64,
             bitmap_len: bitmap.len() as u64,
             crc32c: crc32c_fast(bitmap.as_bytes()),
+            seq: 0,
         }
     }
 
@@ -487,6 +494,7 @@ impl DeletedPointer {
             deleted_count: snapshot_end,
             bitmap_len: 0,
             crc32c: 0,
+            seq: 0,
         }
     }
 
@@ -501,8 +509,15 @@ impl DeletedPointer {
         } else {
             String::new()
         };
+        // #676: trailing `seq=<record_seq>` (omitted when unknown,
+        // so legacy lines stay byte-identical).
+        let seq_suffix = if self.seq > 0 {
+            format!(" seq={}", self.seq)
+        } else {
+            String::new()
+        };
         format!(
-            "v1 {} {} {} {} {:08x} {:08x} {} {} {} {:08x}{}\n",
+            "v1 {} {} {} {} {:08x} {:08x} {} {} {} {:08x}{}{}\n",
             self.txid,
             self.gen_name,
             self.layout.epoch,
@@ -513,7 +528,8 @@ impl DeletedPointer {
             self.deleted_count,
             self.bitmap_len,
             self.crc32c,
-            codec_suffix
+            codec_suffix,
+            seq_suffix
         )
     }
 
@@ -544,14 +560,30 @@ impl DeletedPointer {
         let deleted_count = parse_u64_field(it.next().unwrap_or_default(), "deleted_count")?;
         let bitmap_len = parse_u64_field(it.next().unwrap_or_default(), "bitmap_len")?;
         let crc32c = parse_hex_u32(it.next().unwrap_or_default(), "crc32c")?;
-        let codec_crc = match it.next() {
-            None => 0,
-            Some(field) => parse_hex_u32(field, "codec_crc")?,
-        };
-        if it.next().is_some() {
-            return Err(deleted_corrupt(
-                ".deleted line has trailing fields".to_string(),
-            ));
+        // Optional trailing fields in either order context: the
+        // codec CRC (compressed generations) and `#676`'s tagged
+        // `seq=<record_seq>`; anything else is trailing garbage.
+        let mut codec_crc = 0;
+        let mut seen_codec = false;
+        let mut seq = 0;
+        let mut seen_seq = false;
+        for field in it {
+            if let Some(v) = field.strip_prefix("seq=") {
+                if seen_seq {
+                    return Err(deleted_corrupt(
+                        ".deleted line has duplicate seq field".to_string(),
+                    ));
+                }
+                seq = parse_u64_field(v, "seq")?;
+                seen_seq = true;
+            } else if !seen_codec {
+                codec_crc = parse_hex_u32(field, "codec_crc")?;
+                seen_codec = true;
+            } else {
+                return Err(deleted_corrupt(
+                    ".deleted line has trailing fields".to_string(),
+                ));
+            }
         }
         Ok(DeletedPointer {
             txid,
@@ -567,6 +599,7 @@ impl DeletedPointer {
             deleted_count,
             bitmap_len,
             crc32c,
+            seq,
         })
     }
 
@@ -920,6 +953,40 @@ impl DeletedState {
             }
         }
         false
+    }
+}
+
+/// Unlink a superseded tombstone bitmap (#676 defence in depth):
+/// re-read the live pointer under the partition writer guard and
+/// NEVER unlink the payload it still names. Callers that GC a
+/// predecessor bitmap after publishing a successor must use this
+/// instead of a bare `remove_file`: if the successor flip did not
+/// land (skipped apply, crashed publisher), the pointer still
+/// names the predecessor and unlinking it would leave a dangling
+/// live pointer. An unreadable pointer also blocks the unlink
+/// (recovery reports it; orphan GC is the backstop).
+pub(crate) fn remove_deleted_bitmap_if_unreferenced(partition_root: &Path, txid: u64) {
+    let entry = writer_guard_entry(partition_root);
+    let _writer_guard = entry.mutex.lock();
+    match DeletedPointer::read_from(partition_root) {
+        Ok(Some(ptr)) if ptr.txid == txid => {}
+        Ok(_) => {
+            let _ = fs::remove_file(partition_root.join(deleted_bitmap_file_name(txid)));
+        }
+        Err(_) => {}
+    }
+}
+
+/// UPDATE twin of [`remove_deleted_bitmap_if_unreferenced`].
+pub(crate) fn remove_updated_patch_if_unreferenced(partition_root: &Path, txid: u64) {
+    let entry = writer_guard_entry(partition_root);
+    let _writer_guard = entry.mutex.lock();
+    match UpdatedPointer::read_from(partition_root) {
+        Ok(Some(ptr)) if ptr.txid == txid => {}
+        Ok(_) => {
+            let _ = fs::remove_file(partition_root.join(updated_patch_file_name(txid)));
+        }
+        Err(_) => {}
     }
 }
 
@@ -1401,6 +1468,9 @@ pub struct UpdatedPointer {
     pub file_len: u64,
     /// CRC-32C of the patch file bytes.
     pub crc32c: u32,
+    /// Log position (`record_seq`) of the producing commit (#676;
+    /// see [`DeletedPointer::seq`]). 0 = unknown.
+    pub seq: u64,
 }
 
 impl UpdatedPointer {
@@ -1422,6 +1492,7 @@ impl UpdatedPointer {
             patch_count: patches.len() as u64,
             file_len: bytes.len() as u64,
             crc32c: crc32c_fast(bytes),
+            seq: 0,
         }
     }
 
@@ -1433,8 +1504,14 @@ impl UpdatedPointer {
         } else {
             String::new()
         };
+        // #676: trailing `seq=<record_seq>` (omitted when unknown).
+        let seq_suffix = if self.seq > 0 {
+            format!(" seq={}", self.seq)
+        } else {
+            String::new()
+        };
         format!(
-            "v1 {} {} {} {} {:08x} {:08x} {} {} {} {:08x}{}\n",
+            "v1 {} {} {} {} {:08x} {:08x} {} {} {} {:08x}{}{}\n",
             self.txid,
             self.gen_name,
             self.layout.epoch,
@@ -1445,7 +1522,8 @@ impl UpdatedPointer {
             self.patch_count,
             self.file_len,
             self.crc32c,
-            codec_suffix
+            codec_suffix,
+            seq_suffix
         )
     }
 
@@ -1474,14 +1552,29 @@ impl UpdatedPointer {
         let patch_count = parse_u64_field(it.next().unwrap_or_default(), "patch_count")?;
         let file_len = parse_u64_field(it.next().unwrap_or_default(), "file_len")?;
         let crc32c = parse_hex_u32(it.next().unwrap_or_default(), "crc32c")?;
-        let codec_crc = match it.next() {
-            None => 0,
-            Some(field) => parse_hex_u32(field, "codec_crc")?,
-        };
-        if it.next().is_some() {
-            return Err(updated_corrupt(
-                ".updated line has trailing fields".to_string(),
-            ));
+        // Optional trailing codec CRC and `#676`'s tagged
+        // `seq=<record_seq>` (see `DeletedPointer::parse_line`).
+        let mut codec_crc = 0;
+        let mut seen_codec = false;
+        let mut seq = 0;
+        let mut seen_seq = false;
+        for field in it {
+            if let Some(v) = field.strip_prefix("seq=") {
+                if seen_seq {
+                    return Err(updated_corrupt(
+                        ".updated line has duplicate seq field".to_string(),
+                    ));
+                }
+                seq = parse_u64_field(v, "seq")?;
+                seen_seq = true;
+            } else if !seen_codec {
+                codec_crc = parse_hex_u32(field, "codec_crc")?;
+                seen_codec = true;
+            } else {
+                return Err(updated_corrupt(
+                    ".updated line has trailing fields".to_string(),
+                ));
+            }
         }
         Ok(UpdatedPointer {
             txid,
@@ -1497,6 +1590,7 @@ impl UpdatedPointer {
             patch_count,
             file_len,
             crc32c,
+            seq,
         })
     }
 

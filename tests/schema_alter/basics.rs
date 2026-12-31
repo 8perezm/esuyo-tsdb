@@ -378,6 +378,8 @@ pub(super) fn find_files(root: &Path, name: &str) -> Vec<PathBuf> {
     }
     let mut out = Vec::new();
     walk(root, name, &mut out, 0);
+    // Sorted, so callers never depend on directory order (#679).
+    out.sort();
     out
 }
 

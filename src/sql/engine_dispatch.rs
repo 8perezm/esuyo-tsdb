@@ -431,6 +431,10 @@ impl Engine {
     /// of silently swallowing the other columns. Returns BOOLEAN:
     /// `true` when `applied_seq >= seq` was reached within the
     /// timeout, `false` on timeout (see <https://tsdb.esuyo.com/docs/run/replication/>).
+    /// On a Raft node whose core has stopped (shut down or
+    /// failed-stop, #539) it instead returns a `NotLeader` error
+    /// naming the stopped core at once, unless the seq was already
+    /// reached. Standalone behaviour is unchanged (`seq == 0`).
     ///
     /// The wait polls `applied_seq` so a cancellation token (wire
     /// CancelRequest / statement deadline) aborts it promptly with
@@ -524,14 +528,36 @@ impl Engine {
         // forwarded CancelRequest lands. No-op without the feature.
         exec::query_pause_at_select_start(token, self as *const Self as usize);
         exec::query_pause_at_wait_for_seq(seq, token);
+        // #539: fetch the Raft runtime once (it is attached before
+        // this engine serves and never detached) so the poll below
+        // can end at once on a stopped core.
+        #[cfg(feature = "server")]
+        let raft_rt = self.raft_runtime();
         let reached = match self.replication() {
             Some(s) => {
                 let deadline =
                     std::time::Instant::now() + std::time::Duration::from_millis(timeout_ms);
                 loop {
                     cancel::check_token(token)?;
-                    if s.applied_seq() >= seq {
+                    let applied = s.applied_seq();
+                    if applied >= seq {
                         break true;
+                    }
+                    // #539: a stopped Raft core will never apply
+                    // the seq, so fail at once with a clear error
+                    // instead of looking like slow replication
+                    // until the caller's timeout. An already-
+                    // reached seq still returns true above (the
+                    // applied check wins), and a genuine timeout
+                    // on a running core still returns false below.
+                    #[cfg(feature = "server")]
+                    if let Some(rt) = &raft_rt {
+                        if let Some(reason) = rt.core_stop_reason() {
+                            return Err(Error::NotLeader(format!(
+                                "{reason}; esuyo_wait_for_seq({seq}) not reached on this node \
+                                 (applied_seq={applied})"
+                            )));
+                        }
                     }
                     if std::time::Instant::now() >= deadline {
                         break false;

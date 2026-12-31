@@ -82,7 +82,7 @@ db.setAutoCommit(true);
 
 `rollback()` and savepoints work as usual. After an error inside a transaction,
 roll back (to a savepoint or completely) before you run more statements. See
-[transactions](/docs/write/transactions/).
+[transactions](/tsdb/docs/write/transactions/).
 
 ## Bulk loading
 
@@ -100,7 +100,7 @@ long rows = copy.copyIn(
         new StringReader("2026-12-13T00:00:00,boiler,70\n2026-12-13T00:00:01,boiler,70\n"));
 ```
 
-See [COPY](/docs/write/copy/).
+See [COPY](/tsdb/docs/write/copy/).
 
 ## Connection pooling
 

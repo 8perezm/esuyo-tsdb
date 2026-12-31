@@ -1408,6 +1408,46 @@ impl<'a> ExprPlanner<'a> {
             }
             "__json_exists" | "__json_exists_any" | "__json_exists_all" | "__json_contains" => {
                 arity((2, 2))?;
+                // PostgreSQL: `jsonb ? text` only — a non-text right
+                // operand is "operator does not exist" (42883), not a
+                // coercion of the operand to text. `?|`/`?&` take
+                // text[]; a scalar non-text operand is refused here
+                // too (a text scalar fails later, as in PostgreSQL).
+                if name != "__json_contains" {
+                    let rhs_ty = arg_tys[1];
+                    let bad = if name == "__json_exists" {
+                        !matches!(
+                            rhs_ty,
+                            SqlType::Text
+                                | SqlType::Symbol
+                                | SqlType::TypedText(_, _)
+                                | SqlType::Null
+                        )
+                    } else {
+                        matches!(
+                            rhs_ty,
+                            SqlType::Short
+                                | SqlType::Int
+                                | SqlType::Long
+                                | SqlType::Float
+                                | SqlType::Real
+                                | SqlType::Bool
+                                | SqlType::Numeric(_)
+                        )
+                    };
+                    if bad {
+                        return Err(Error::UndefinedFunction(format!(
+                            "operator does not exist: jsonb {op} {rhs_ty}",
+                            op = if name == "__json_exists" {
+                                "?"
+                            } else if name == "__json_exists_any" {
+                                "?|"
+                            } else {
+                                "?&"
+                            }
+                        )));
+                    }
+                }
                 SqlType::Bool
             }
             "__json_get_path" => {
@@ -2169,6 +2209,16 @@ impl<'a> ExprPlanner<'a> {
                 arity((2, 2))?;
                 require_numeric(arg_tys[0], name)?;
                 require_numeric(arg_tys[1], name)?;
+                // PostgreSQL div/mod exist only for integer and
+                // numeric arguments (42883 for float8/real operands).
+                if matches!(arg_tys[0], SqlType::Float | SqlType::Real)
+                    || matches!(arg_tys[1], SqlType::Float | SqlType::Real)
+                {
+                    return Err(Error::UndefinedFunction(format!(
+                        "function {name}({}, {}) does not exist",
+                        arg_tys[0], arg_tys[1]
+                    )));
+                }
                 if arg_tys[0].is_integer() && arg_tys[1].is_integer() {
                     SqlType::Long
                 } else if matches!(arg_tys[0], SqlType::Numeric(_))

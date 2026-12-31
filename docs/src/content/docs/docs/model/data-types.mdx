@@ -4,7 +4,7 @@ description: Which column type to use for times, names, text, numbers, money and
 ---
 
 This page helps you pick a type for each column. The full list of types and
-their spellings is in the [data types reference](/docs/reference/data-types/).
+their spellings is in the [data types reference](/tsdb/docs/reference/data-types/).
 
 | Your value | Use |
 |---|---|
@@ -51,7 +51,7 @@ SELECT customer, quantity, price, details->>'channel' AS channel FROM orders;
 ## Times
 
 The first `TIMESTAMP` or `TIMESTAMPTZ` column is the
-[time column](/docs/model/tables/#the-time-column) of the table.
+[time column](/tsdb/docs/model/tables/#the-time-column) of the table.
 
 - `TIMESTAMP` stores the date and time as written. A value with an offset, such
   as `2026-12-11T10:00:00+01:00`, keeps its written wall-clock time. Use
@@ -63,7 +63,7 @@ Timestamps reach your client with microsecond precision.
 ## Names and text
 
 `SYMBOL` suits a limited set of values that appear on many rows. `TEXT` suits
-values that are mostly different. See [Symbols](/docs/model/symbols/).
+values that are mostly different. See [Symbols](/tsdb/docs/model/symbols/).
 
 ## Numbers
 
@@ -98,4 +98,4 @@ INSERT INTO counts VALUES (3000000000);
 Columns accept `NULL` unless you add `NOT NULL`.
 
 Arrays such as `BIGINT[]` and `TEXT[]` are column types too; see
-[JSON and arrays](/docs/query/json-and-arrays/).
+[JSON and arrays](/tsdb/docs/query/json-and-arrays/).

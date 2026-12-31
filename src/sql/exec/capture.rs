@@ -1437,10 +1437,9 @@ pub(super) fn gc_superseded_update_patches(staged: &[StagedUpdate], txid: u64) {
     for s in staged {
         if let Some(prev_txid) = s.prev_txid {
             if prev_txid != txid {
-                let _ = std::fs::remove_file(
-                    s.part_root
-                        .join(crate::partition::updated_patch_file_name(prev_txid)),
-                );
+                // #676: never unlink a payload the live pointer
+                // still names (guarded re-read, writer guard held).
+                crate::partition::remove_updated_patch_if_unreferenced(&s.part_root, prev_txid);
             }
         }
     }
