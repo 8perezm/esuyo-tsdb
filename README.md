@@ -1,7 +1,7 @@
 <p align="center">
   <picture>
-    <source media="(prefers-color-scheme: dark)" srcset="docs/assets/readme-dark.png">
-    <img src="docs/assets/readme-light.png" alt="esuyo tsdb: SQL for things that happen over time. An hour of trades drawn as one minute bars.">
+    <source media="(prefers-color-scheme: dark)" srcset="services/website/assets/readme-dark.png">
+    <img src="services/website/assets/readme-light.png" alt="esuyo tsdb: SQL for things that happen over time. An hour of trades drawn as one minute bars.">
   </picture>
 </p>
 

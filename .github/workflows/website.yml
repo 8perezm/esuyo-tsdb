@@ -5,9 +5,9 @@ name: Website
 on:
   push:
     branches: [main]
-    paths: ['docs/**', '.github/workflows/website.yml']
+    paths: ['services/website/**', '.github/workflows/website.yml']
   pull_request:
-    paths: ['docs/**', '.github/workflows/website.yml']
+    paths: ['services/website/**', '.github/workflows/website.yml']
   workflow_dispatch:
 
 permissions:
@@ -53,7 +53,7 @@ jobs:
         uses: docker/build-push-action@v7
         continue-on-error: true
         with:
-          context: docs
+          context: services/website
           platforms: linux/amd64,linux/arm64
           push: ${{ env.PUBLISH == 'true' }}
           tags: ${{ steps.meta.outputs.tags }}
@@ -65,7 +65,7 @@ jobs:
       - if: steps.publish.outcome == 'failure'
         uses: docker/build-push-action@v7
         with:
-          context: docs
+          context: services/website
           platforms: linux/amd64,linux/arm64
           push: ${{ env.PUBLISH == 'true' }}
           tags: ${{ steps.meta.outputs.tags }}
