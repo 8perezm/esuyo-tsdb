@@ -30,6 +30,10 @@ prefix=${3:-esuyo-smoke}
 port=${ESUYO_SMOKE_PORT:-15432}
 name="${prefix}-$$"
 volume="${prefix}-data-$$"
+# The --rm runs below (--version, no-password refusal) would each
+# leave an anonymous volume behind for the image's /data VOLUME;
+# they share this named one instead, removed by the same trap.
+check_volume="${prefix}-checkdata-$$"
 steps=0
 
 fail() {
@@ -51,11 +55,15 @@ docker image inspect "$image" >/dev/null 2>&1 \
 cleanup() {
     docker rm -f "$name" >/dev/null 2>&1 || true
     docker volume rm "$volume" >/dev/null 2>&1 || true
+    docker volume rm "$check_volume" >/dev/null 2>&1 || true
 }
 trap cleanup EXIT
 
+docker volume create "$check_volume" >/dev/null \
+    || fail "could not create volume '$check_volume'"
+
 # --- 1. version lines -------------------------------------------------
-got=$(docker run --rm "$image" --version 2>&1) \
+got=$(docker run --rm -v "$check_volume:/data" "$image" --version 2>&1) \
     || fail "esuyo-server --version failed: $got"
 if [[ -n $expected ]]; then
     [[ $got == "esuyo-server $expected" ]] \
@@ -66,7 +74,8 @@ else
 fi
 note "--version: $got"
 
-got=$(docker run --rm --entrypoint /usr/local/bin/esuyo-gateway \
+got=$(docker run --rm -v "$check_volume:/data" \
+    --entrypoint /usr/local/bin/esuyo-gateway \
     "$image" --version 2>&1) \
     || fail "esuyo-gateway --version failed: $got"
 if [[ -n $expected ]]; then
@@ -79,7 +88,7 @@ fi
 note "--version: $got"
 
 # --- 2. no password -> refuses ---------------------------------------
-if out=$(docker run --rm "$image" 2>&1); then
+if out=$(docker run --rm -v "$check_volume:/data" "$image" 2>&1); then
     fail "container started without ESUYO_PASSWORD (output: $out)"
 fi
 grep -qi 'password' <<<"$out" \
@@ -89,9 +98,14 @@ note "starting without ESUYO_PASSWORD refuses (password required)"
 # --- 3. start with password, create/insert/select over psql ----------
 if [[ -n ${ESUYO_SMOKE_PASSWORD:-} ]]; then
     pw=$ESUYO_SMOKE_PASSWORD
-else
+elif command -v openssl >/dev/null 2>&1; then
     pw=$(openssl rand -hex 16)
+elif [[ -x /dev/urandom ]]; then
+    pw=$(head -c 16 /dev/urandom | od -An -tx1 | tr -d ' \n')
+else
+    fail "no way to generate a throwaway password (need openssl or /dev/urandom); set ESUYO_SMOKE_PASSWORD"
 fi
+[[ -n $pw ]] || fail "generated password is empty"
 
 psql_q() {
     PGPASSWORD="$pw" psql -h 127.0.0.1 -p "$port" -U esuyo -d esuyo \

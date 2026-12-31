@@ -8,13 +8,20 @@
 #
 # After the release exists, the container-image jobs below publish
 # ghcr.io/8perezm/esuyo-tsdb:<version> and :latest as ONE multi-arch
-# manifest (linux/amd64 + linux/arm64). Each architecture builds on
-# its own native runner (no emulated compile), is smoke-tested with
-# scripts/container-smoke.sh, and only then pushed (by digest); the
-# merge job assembles the multi-arch tags. Re-runs re-create the same
-# version tag harmlessly and never move :latest backwards (the merge
-# job compares the version label currently on :latest first).
-# packages: write is granted only to the three image jobs.
+# manifest (linux/amd64 + linux/arm64). Each architecture builds
+# ONCE on its own native runner (no emulated compile) with the
+# docker-container Buildx driver (push-by-digest needs it), pushing
+# only an untagged digest; the image is pulled back by that digest
+# and smoke-tested with scripts/container-smoke.sh. Only when both
+# architectures passed does the merge job (scripts/container-merge.sh)
+# create the <version>/:latest tags and add the container section to
+# the release notes, so the notes never advertise an unpublished
+# image. Re-runs re-create the same version tag harmlessly and never
+# move :latest backwards (the merge script compares the version
+# label currently on :latest and fails rather than overwrite an
+# unreadable :latest). packages: write is granted only to the three
+# image jobs (contents: write additionally on the merge job, for the
+# release-notes edit after a successful publish).
 name: Release
 
 # Run by hand only: nothing is tagged or released just by pushing.
@@ -39,12 +46,16 @@ jobs:
       contents: read
     uses: ./.github/workflows/ci.yml
 
-  # Build + smoke-test + push-by-digest for one architecture on its
-  # native runner. The two jobs are identical except for the runner,
-  # platform and TARGET_CPU (x86-64 is the release tarball's generic
-  # baseline; generic is the arm64 equivalent). Nothing is tagged in
-  # the registry here: the merge job below creates <version>/ :latest
-  # from the two digests, so a half-published pair can never be seen.
+  # Build + push-by-digest + smoke-test for one architecture on its
+  # native runner, in ONE compile: docker/setup-buildx-action gives
+  # the docker-container driver that push-by-digest requires (the
+  # default docker driver refuses it). The image is pulled back by
+  # digest for the smoke test; nothing is tagged in the registry
+  # here, so the merge job below is what publishes <version>/:latest
+  # from the two digests — a half-published pair can never be seen.
+  # The two jobs are identical except for the runner, platform and
+  # TARGET_CPU (x86-64 is the release tarball's generic baseline;
+  # generic is the arm64 equivalent).
   image-amd64:
     name: container image (linux/amd64)
     needs: release
@@ -79,23 +90,11 @@ jobs:
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends postgresql-client
 
-      - name: Build the amd64 image (loaded locally for the smoke test)
-        env:
-          VERSION: ${{ steps.version.outputs.version }}
-        run: |
-          docker buildx build --platform linux/amd64 --load \
-            --file packaging/Dockerfile \
-            --build-arg ESUYO_RELEASE_VERSION="$VERSION" \
-            --build-arg TARGET_CPU=x86-64 \
-            --tag "esuyo-tsdb:$VERSION-amd64" .
-
-      - name: Smoke-test the amd64 image
-        env:
-          VERSION: ${{ steps.version.outputs.version }}
-        run: bash scripts/container-smoke.sh "esuyo-tsdb:$VERSION-amd64" "$VERSION"
+      - name: Set up Buildx (docker-container driver, for push-by-digest)
+        uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4
 
       - id: push
-        name: Push the amd64 image by digest (smoke passed first)
+        name: Build the amd64 image once and push it by digest
         env:
           VERSION: ${{ steps.version.outputs.version }}
         run: |
@@ -110,6 +109,16 @@ jobs:
           test -n "$digest" && test "$digest" != "null"
           echo "digest=$digest" >> "$GITHUB_OUTPUT"
           echo "amd64 image digest: $digest"
+
+      - name: Pull the amd64 image back by digest and smoke-test it
+        env:
+          VERSION: ${{ steps.version.outputs.version }}
+          DIGEST: ${{ steps.push.outputs.digest }}
+        run: |
+          set -euo pipefail
+          docker pull "ghcr.io/8perezm/esuyo-tsdb@$DIGEST"
+          docker tag "ghcr.io/8perezm/esuyo-tsdb@$DIGEST" "esuyo-tsdb:$VERSION-amd64"
+          bash scripts/container-smoke.sh "esuyo-tsdb:$VERSION-amd64" "$VERSION"
 
   image-arm64:
     name: container image (linux/arm64)
@@ -145,23 +154,11 @@ jobs:
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends postgresql-client
 
-      - name: Build the arm64 image (loaded locally for the smoke test)
-        env:
-          VERSION: ${{ steps.version.outputs.version }}
-        run: |
-          docker buildx build --platform linux/arm64 --load \
-            --file packaging/Dockerfile \
-            --build-arg ESUYO_RELEASE_VERSION="$VERSION" \
-            --build-arg TARGET_CPU=generic \
-            --tag "esuyo-tsdb:$VERSION-arm64" .
-
-      - name: Smoke-test the arm64 image
-        env:
-          VERSION: ${{ steps.version.outputs.version }}
-        run: bash scripts/container-smoke.sh "esuyo-tsdb:$VERSION-arm64" "$VERSION"
+      - name: Set up Buildx (docker-container driver, for push-by-digest)
+        uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4
 
       - id: push
-        name: Push the arm64 image by digest (smoke passed first)
+        name: Build the arm64 image once and push it by digest
         env:
           VERSION: ${{ steps.version.outputs.version }}
         run: |
@@ -177,21 +174,38 @@ jobs:
           echo "digest=$digest" >> "$GITHUB_OUTPUT"
           echo "arm64 image digest: $digest"
 
-  # Assemble the two per-arch digests into the one multi-arch tag.
-  # The <version> tag is (re)created pointing at the same pair on a
-  # re-run — harmless. :latest additionally moves only when the
-  # version currently labelled on :latest is not newer than this
-  # release, so re-running an older release cannot move it backwards.
+      - name: Pull the arm64 image back by digest and smoke-test it
+        env:
+          VERSION: ${{ steps.version.outputs.version }}
+          DIGEST: ${{ steps.push.outputs.digest }}
+        run: |
+          set -euo pipefail
+          docker pull "ghcr.io/8perezm/esuyo-tsdb@$DIGEST"
+          docker tag "ghcr.io/8perezm/esuyo-tsdb@$DIGEST" "esuyo-tsdb:$VERSION-arm64"
+          bash scripts/container-smoke.sh "esuyo-tsdb:$VERSION-arm64" "$VERSION"
+
+  # Assemble the two per-arch digests into the one multi-arch tag
+  # via scripts/container-merge.sh (the same script the container
+  # CI workflow exercises against a throwaway local registry). The
+  # <version> tag is (re)created pointing at the same pair on a
+  # re-run — harmless. :latest moves only when it does not exist yet
+  # or is labelled with an older-or-equal version; an existing but
+  # unreadable :latest (single-arch shapes included) fails the job
+  # instead of being overwritten. Only after the tags exist does
+  # this job add the container section to the release notes, so the
+  # notes never advertise an image that was not published.
   image-merge:
     name: container image (multi-arch publish)
     needs: [image-amd64, image-arm64]
     if: github.server_url == 'https://github.com'
     permissions:
-      contents: read
+      contents: write
       packages: write
     runs-on: ubuntu-22.04
     timeout-minutes: 15
     steps:
+      - uses: actions/checkout@v7
+
       - name: Log in to GHCR
         env:
           GHCR_TOKEN: ${{ secrets.GITHUB_TOKEN }}
@@ -202,39 +216,35 @@ jobs:
       - name: Publish <version> (and :latest, unless that would move backwards)
         env:
           VERSION: ${{ needs.image-amd64.outputs.version }}
+          ARM64_VERSION: ${{ needs.image-arm64.outputs.version }}
           AMD64_DIGEST: ${{ needs.image-amd64.outputs.digest }}
           ARM64_DIGEST: ${{ needs.image-arm64.outputs.digest }}
         run: |
           set -euo pipefail
-          image=ghcr.io/8perezm/esuyo-tsdb
           test -n "$VERSION" && test -n "$AMD64_DIGEST" && test -n "$ARM64_DIGEST"
-          # The version this release was built as, from the image label.
-          built=$(docker buildx imagetools inspect \
-            --format '{{ index .Image.Labels "org.opencontainers.image.version" }}' \
-            "$image@$AMD64_DIGEST")
-          test "$built" = "$VERSION" \
-            || { echo "amd64 image label version '$built' != release version '$VERSION'" >&2; exit 1; }
-          # The version currently labelled on :latest (empty if none
-          # or unreadable — then :latest simply takes this release).
-          current=
-          if first=$(docker buildx imagetools inspect \
-               --format '{{ (index .Manifest.Manifests 0).Digest }}' \
-               "$image:latest" 2>/dev/null) && [[ -n $first ]]; then
-            current=$(docker buildx imagetools inspect \
-              --format '{{ index .Image.Labels "org.opencontainers.image.version" }}' \
-              "$image@$first" 2>/dev/null || true)
-          fi
-          tags=(-t "$image:$VERSION")
-          if [[ -n $current && $current != "$VERSION" \
-                && $(printf '%s\n%s\n' "$VERSION" "$current" | sort -V | tail -n 1) == "$current" ]]; then
-            echo ":latest is at $current, newer than $VERSION; leaving :latest unchanged."
+          test "$VERSION" = "$ARM64_VERSION" \
+            || { echo "arch version outputs disagree: amd64='$VERSION' arm64='$ARM64_VERSION'" >&2; exit 1; }
+          bash scripts/container-merge.sh \
+            ghcr.io/8perezm/esuyo-tsdb "$VERSION" "$AMD64_DIGEST" "$ARM64_DIGEST"
+
+      - name: Add the container section to the release notes (image is published now)
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          VERSION: ${{ needs.image-amd64.outputs.version }}
+        run: |
+          set -euo pipefail
+          notes="${RUNNER_TEMP}/release-notes-published.md"
+          gh release view "$VERSION" --json body --jq .body > "$notes"
+          if grep -q '^## Container image' "$notes"; then
+            echo "Release notes already carry the container section; leaving them as-is."
           else
-            tags+=(-t "$image:latest")
-            echo "Publishing :latest at $VERSION (currently labelled: ${current:-none})."
+            {
+              printf '\n## Container image\n\n'
+              printf 'Multi-arch (linux/amd64, linux/arm64): `ghcr.io/8perezm/esuyo-tsdb:%s` (and `:latest`).\n' "$VERSION"
+              printf 'Run one node: `docker run -d --name esuyo -v esuyo-data:/data -e ESUYO_PASSWORD=<password> -p 127.0.0.1:5432:5432 ghcr.io/8perezm/esuyo-tsdb:%s`.\n' "$VERSION"
+            } >> "$notes"
+            gh release edit "$VERSION" --notes-file "$notes"
           fi
-          docker buildx imagetools create "${tags[@]}" \
-            "$image@$AMD64_DIGEST" "$image@$ARM64_DIGEST"
-          docker buildx imagetools inspect "$image:$VERSION"
 
   release:
     needs: checks
@@ -301,9 +311,6 @@ jobs:
             printf 'Linux x86_64: `esuyo-%s-linux-x86_64.tar.gz` (with `.sha256`).\n' "$VERSION"
             printf 'Built on Ubuntu 22.04 (glibc 2.35) with the generic x86-64 CPU baseline (no `target-cpu=native`).\n'
             printf 'Contains `esuyo-server`, `esuyo-gateway`, `LICENSE` and `README.md`.\n'
-            printf '\n## Container image\n\n'
-            printf 'Multi-arch (linux/amd64, linux/arm64): `ghcr.io/8perezm/esuyo-tsdb:%s` (and `:latest`).\n' "$VERSION"
-            printf 'Run one node: `docker run -d --name esuyo -v esuyo-data:/data -e ESUYO_PASSWORD=<password> -p 127.0.0.1:5432:5432 ghcr.io/8perezm/esuyo-tsdb:%s`.\n' "$VERSION"
           } >> "$RELEASE_NOTES_FILE"
 
       - name: Create the release (or fill in missing assets on a re-run)

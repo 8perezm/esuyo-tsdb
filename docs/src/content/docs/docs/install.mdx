@@ -4,7 +4,9 @@ description: Build the esuyo tsdb server from source on Linux, start it and conn
 ---
 import { Steps } from '@astrojs/starlight/components';
 
-esuyo tsdb runs on Linux (x86_64). These steps were written for Ubuntu 24.04.
+esuyo tsdb runs on Linux (x86_64 and arm64). The build-from-source steps
+below were written for Ubuntu 24.04 on x86_64; the Docker section further
+down also runs on Windows and macOS.
 
 ## Build from source
 
@@ -61,7 +63,7 @@ On Windows in PowerShell:
 ```powershell
 docker run -d --name esuyo `
   -v esuyo-data:/data `
-  -e ESUYO_PASSWORD="choose-a-password" `
+  -e ESUYO_PASSWORD='choose-a-password' `
   -p 127.0.0.1:5432:5432 `
   ghcr.io/8perezm/esuyo-tsdb:latest
 ```
@@ -74,7 +76,7 @@ PGPASSWORD='choose-a-password' psql -h 127.0.0.1 -p 5432 -U esuyo -d esuyo
 ```
 
 ```powershell
-$env:PGPASSWORD = "choose-a-password"
+$env:PGPASSWORD = 'choose-a-password'
 psql -h 127.0.0.1 -p 5432 -U esuyo -d esuyo
 ```
 
@@ -84,7 +86,7 @@ starting the container again (with the same volume, name, password and port)
 brings your data back.
 
 To upgrade, pull the new image, stop and remove the old container, and start
-it again with the same volume — your data carries over:
+it again with the same volume — the new container mounts that volume:
 
 ```sh
 docker pull ghcr.io/8perezm/esuyo-tsdb:latest  # or pin a version, e.g. :1.2.3

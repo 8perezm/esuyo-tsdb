@@ -1,10 +1,16 @@
-# Container image smoke check: builds the linux/amd64 image and runs
-# scripts/container-smoke.sh against it. Nothing is pushed anywhere
-# (no registry login, no --push) — publishing is the Release
-# workflow's job (release.yml, run by hand). This workflow runs when
-# the image inputs change — the Dockerfile, its .dockerignore, the
-# smoke script, the Cargo manifests, build.rs, the pinned toolchain,
-# the licence file or the Rust sources — and whenever run by hand.
+# Container image smoke check: exercises the SAME build/push/merge
+# mechanics as the Release workflow, against a throwaway local
+# registry on the runner — so the first real release is not the
+# first run of this logic:
+#   setup-buildx (docker-container driver) -> one build ->
+#   push-by-digest to the local registry -> pull back by digest ->
+#   scripts/container-smoke.sh -> scripts/container-merge.sh
+#   (single-arch mode; the release passes both arch digests).
+# Nothing leaves the runner: the registry is a local container that
+# dies with the job, there is no registry login, and no image is
+# published. Runs when the image inputs change (Dockerfile,
+# .dockerignore, smoke/merge scripts, Cargo files, build.rs, the
+# pinned toolchain, LICENSE, sources) and whenever run by hand.
 # Least privilege: contents: read only, no secrets.
 name: Container image
 
@@ -16,6 +22,7 @@ on:
       - 'packaging/Dockerfile'
       - '.dockerignore'
       - 'scripts/container-smoke.sh'
+      - 'scripts/container-merge.sh'
       - 'Cargo.toml'
       - 'Cargo.lock'
       - 'build.rs'
@@ -28,6 +35,7 @@ on:
       - 'packaging/Dockerfile'
       - '.dockerignore'
       - 'scripts/container-smoke.sh'
+      - 'scripts/container-merge.sh'
       - 'Cargo.toml'
       - 'Cargo.lock'
       - 'build.rs'
@@ -45,7 +53,7 @@ concurrency:
 
 jobs:
   smoke:
-    name: container image smoke (linux/amd64, no push)
+    name: container image smoke (linux/amd64, local registry, no push)
     runs-on: ubuntu-22.04
     timeout-minutes: 45
     permissions:
@@ -58,25 +66,73 @@ jobs:
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends postgresql-client
 
-      # The binaries must report the Cargo.toml version here (this is
-      # not a release build; ESUYO_RELEASE_VERSION is what the Docker
-      # build passes to build.rs, in place of the absent .git).
-      - name: Build the amd64 image (local only, nothing is pushed)
+      # Throwaway registry on loopback. The Buildx builder below runs
+      # with host networking so it can reach this localhost registry
+      # exactly as it would a remote one.
+      - name: Start a throwaway local registry
+        run: |
+          set -euo pipefail
+          docker run -d --name smoke-registry -p 127.0.0.1:5000:5000 registry:2
+          for _ in $(seq 1 50); do
+            curl -fs http://127.0.0.1:5000/v2/ >/dev/null 2>&1 && break
+            sleep 0.5
+          done
+          curl -fs http://127.0.0.1:5000/v2/ >/dev/null
+
+      - name: Set up Buildx (docker-container driver, host networking)
+        uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4
+        with:
+          driver-opts: network=host
+
+      # One compile, pushed by digest to the local registry — the
+      # same exporter the release workflow uses for GHCR.
+      - id: push
+        name: Build the amd64 image once and push it by digest (local)
         run: |
           set -euo pipefail
           version=$(awk -F'"' '/^version = / {print $2; exit}' Cargo.toml)
           test -n "$version"
-          docker buildx build --platform linux/amd64 --load \
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+          docker buildx build --platform linux/amd64 \
             --file packaging/Dockerfile \
             --build-arg ESUYO_RELEASE_VERSION="$version" \
             --build-arg TARGET_CPU=x86-64 \
-            --tag "esuyo-tsdb:ci-$version" .
+            --metadata-file "${RUNNER_TEMP}/image-ci.json" \
+            --output type=image,name=localhost:5000/esuyo-tsdb-smoke,push-by-digest=true,push=true .
+          digest=$(jq -r '."containerimage.digest"' "${RUNNER_TEMP}/image-ci.json")
+          test -n "$digest" && test "$digest" != "null"
+          echo "digest=$digest" >> "$GITHUB_OUTPUT"
+          echo "local amd64 image digest: $digest"
 
-      - name: Smoke-test the image
+      - name: Pull by digest and smoke-test the image
+        env:
+          VERSION: ${{ steps.push.outputs.version }}
+          DIGEST: ${{ steps.push.outputs.digest }}
         run: |
           set -euo pipefail
-          version=$(awk -F'"' '/^version = / {print $2; exit}' Cargo.toml)
-          bash scripts/container-smoke.sh "esuyo-tsdb:ci-$version" "$version"
+          docker pull "localhost:5000/esuyo-tsdb-smoke@$DIGEST"
+          docker tag "localhost:5000/esuyo-tsdb-smoke@$DIGEST" "esuyo-tsdb:ci-$VERSION"
+          bash scripts/container-smoke.sh "esuyo-tsdb:ci-$VERSION" "$VERSION"
 
-      - name: Confirm nothing was pushed
-        run: echo "Container smoke passed; no registry login or push was performed."
+      # The release merge logic itself, against the local registry:
+      # first publish creates :<version> and :latest; the identical
+      # re-run must be harmless and leave :latest at the same version.
+      - name: Run the merge logic against the local registry (twice)
+        env:
+          VERSION: ${{ steps.push.outputs.version }}
+          DIGEST: ${{ steps.push.outputs.digest }}
+        run: |
+          set -euo pipefail
+          bash scripts/container-merge.sh localhost:5000/esuyo-tsdb-smoke "$VERSION" "$DIGEST"
+          bash scripts/container-merge.sh localhost:5000/esuyo-tsdb-smoke "$VERSION" "$DIGEST"
+          first=$(docker buildx imagetools inspect \
+            --format '{{ (index .Manifest.Manifests 0).Digest }}' \
+            localhost:5000/esuyo-tsdb-smoke:latest)
+          test "$first" = "$DIGEST"
+          echo "merge logic OK twice; :latest -> $first"
+
+      - name: Confirm nothing was published outside this runner
+        run: |
+          echo "Container smoke + merge logic passed against the"
+          echo "throwaway local registry only; no external push occurred."
+          docker rm -f smoke-registry >/dev/null 2>&1 || true
