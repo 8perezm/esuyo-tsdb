@@ -38,9 +38,9 @@ declare the allowed values: a new value is added when you first insert it.
 | Memory | Each different value stays in memory | Grows with the data a query reads |
 
 Use `SYMBOL` for the columns you group by or use in
-[`LATEST ON`](/docs/query/latest-values/), and `TEXT` for everything
+[`LATEST ON`](/tsdb/docs/query/latest-values/), and `TEXT` for everything
 free-form. You can cluster a table by a symbol column; see
-[Clustered partitions](/docs/model/clustered-partitions/).
+[Clustered partitions](/tsdb/docs/model/clustered-partitions/).
 
 <Aside type="tip">
 Use `TEXT` or `UUID` for columns with millions of different values, such as

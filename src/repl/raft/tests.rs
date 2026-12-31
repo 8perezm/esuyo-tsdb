@@ -783,6 +783,108 @@ fn runtime_snapshot_sweep_deletes_only_superseded_persisted() {
     sweep_superseded_snapshot_packages(&dir.path().join("nope"), &[]);
 }
 
+/// #557: a runtime sweep must never unlink a persisted package
+/// while a builder/sender still holds its handle. The install-side
+/// sweep passes no keepers (`install_snapshot` in sm.rs), so on
+/// the pre-fix tree it deletes the package a concurrent build has
+/// just renamed, recorded and cached — and a sender that opens
+/// the package by path afterwards (`send_snapshot_stream`) then
+/// fails. Once every handle is dropped the package is stale and
+/// the next sweep reclaims it (and a crash leaves it to the
+/// startup sweep).
+#[tokio::test]
+async fn runtime_sweep_keeps_package_while_builder_sender_handle_alive_557() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let root = dir.path().join("data");
+    std::fs::create_dir_all(&root).expect("root");
+    let (engine, state, meta, faults) = on_demand_setup(&root, 10).await;
+    let builder = on_demand_test_builder(&engine, &state, &meta, &faults);
+    let cache = Arc::clone(&builder.cache);
+    let built = builder
+        .build_snapshot_single_flight()
+        .await
+        .expect("initial build");
+    let pkg = root
+        .join(".snapshots")
+        .join(format!("{}.pkg", built.meta.snapshot_id));
+    assert!(pkg.exists(), "built persisted package present before sweep");
+    // A sender holds this clone and has not opened the file yet:
+    // the sender opens by path at stream start (network.rs).
+    let sender = (*built.snapshot).clone();
+    // The install-side sweep: no keepers.
+    sweep_superseded_snapshot_packages(&root, &[]);
+    assert!(
+        pkg.exists(),
+        "persisted package with live builder/sender handles must \
+         survive the install-side sweep (#557)"
+    );
+    let opened = std::fs::File::open(sender.path())
+        .expect("sender opens the pinned package by path after the sweep");
+    assert_eq!(
+        opened.metadata().expect("package metadata").len(),
+        sender.len(),
+        "opened package is the sender's package"
+    );
+    drop(opened);
+    // Drop every handle (sender clone, build result, cache entry,
+    // builder): the package is now stale, so a later sweep must
+    // reclaim it rather than leaking it forever.
+    drop(sender);
+    drop(built);
+    match cache.write() {
+        Ok(mut g) => *g = None,
+        Err(p) => *p.into_inner() = None,
+    }
+    drop(builder);
+    drop(cache);
+    // The detached build task may still hold a clone for a few
+    // microseconds after filling its cell; sweep until it drops
+    // (bounded), exactly as the next build/install sweep would.
+    let mut reclaimed = false;
+    for _ in 0..500 {
+        sweep_superseded_snapshot_packages(&root, &[]);
+        if !pkg.exists() {
+            reclaimed = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    assert!(
+        reclaimed,
+        "stale package reclaimed by a later sweep once handles dropped"
+    );
+}
+
+/// #557: the RAII pin covers the windows where a package is in
+/// use before its handle exists (builder rename -> publish,
+/// persisted fast-path load). Both the runtime sweep and the
+/// startup sweep skip a pinned package and delete an unpinned
+/// one; in a fresh process (after a crash) no pins exist, so the
+/// startup sweep still reclaims every stale package.
+#[test]
+fn runtime_and_startup_sweeps_honour_live_package_pin_557() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let root = dir.path().join("data");
+    let snap_dir = root.join(".snapshots");
+    std::fs::create_dir_all(&snap_dir).expect("snap dir");
+    let pinned = snap_dir.join("raft-4999-1-4242-aabbccdd.pkg");
+    let stale = snap_dir.join("raft-7499-1-4242-33445566.pkg");
+    std::fs::write(&pinned, b"x").expect("write pinned pkg");
+    std::fs::write(&stale, b"x").expect("write stale pkg");
+    let pin = SnapshotPackagePin::new(&pinned);
+    sweep_superseded_snapshot_packages(&root, &[]);
+    assert!(pinned.exists(), "pinned package survives runtime sweep");
+    assert!(!stale.exists(), "unpinned stale package deleted");
+    sweep_snapshot_packages(&root, &RaftMeta::default(), None);
+    assert!(pinned.exists(), "pinned package survives startup sweep");
+    drop(pin);
+    sweep_superseded_snapshot_packages(&root, &[]);
+    assert!(
+        !pinned.exists(),
+        "package deleted by next sweep once the pin drops"
+    );
+}
+
 fn set_persisted_applied_seq(root: &Path, wal_seq: u64) {
     let path = root.join(".repl_state");
     let text = std::fs::read_to_string(&path).expect(".repl_state exists");
@@ -3747,4 +3849,230 @@ async fn wait_applied_after_commit_ends_on_core_stopped_526() {
     runtime
         .wait_applied_after_commit_cancellable(&state, applied - 1, &|| Ok(()))
         .expect("#526: already-applied index stays Ok on a stopped core");
+}
+
+/// #539: the user-facing `SELECT esuyo_wait_for_seq(seq, timeout_ms)`
+/// must end promptly with a clear error when the Raft core stops
+/// (mid-wait or already stopped), instead of parking the session
+/// thread for the caller's full timeout. N=2 stopped-core waits
+/// (one parked mid-wait at shutdown, one started after), plus the
+/// running-core controls: reached -> true, short timeout -> false.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn wait_for_seq_sql_ends_on_core_stopped_539() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let root = dir.path().join("data");
+    std::fs::create_dir_all(&root).expect("root");
+    let (engine, state) = make_engine_and_state(&root, 1);
+    engine.init_replication().expect("init replication");
+    let rcfg = RaftConfig {
+        raft_id: 1,
+        peers: vec![(1, "127.0.0.1:1".to_string())],
+        dial_overrides: BTreeMap::new(),
+        election_timeout_min_ms: 300,
+        election_timeout_max_ms: 600,
+        heartbeat_ms: 60,
+        read_mode: RaftReadMode::default(),
+        write_timeout_ms: 10_000,
+        secret: None,
+        faults: Arc::new(FaultControl::new()),
+    };
+    let runtime = start_raft_node(Arc::clone(&engine), Arc::clone(&state), rcfg)
+        .await
+        .expect("raft node starts");
+    let deadline = std::time::Instant::now() + Duration::from_secs(20);
+    while state.applied_seq() == 0 {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "#539: single node never applied its first entry"
+        );
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+    let applied = state.applied_seq();
+    // Running-core controls (N=2): reached -> Bool(true); a short
+    // timeout on an unreachable seq -> Bool(false), not an error.
+    let reached = engine
+        .execute(&format!("SELECT esuyo_wait_for_seq({applied}, 1000)"))
+        .expect("#539: reached wait on running core");
+    assert!(
+        format!("{reached:?}").contains("Some(true)"),
+        "#539: reached wait must be Bool(true), got {reached:?}"
+    );
+    let timed_out = engine
+        .execute("SELECT esuyo_wait_for_seq(999999999, 10)")
+        .expect("#539: short timeout on running core");
+    assert!(
+        format!("{timed_out:?}").contains("Some(false)"),
+        "#539: genuine timeout must stay Bool(false), got {timed_out:?}"
+    );
+    // Parked mid-wait (60 s caller timeout), then stop the core:
+    // the wait must end promptly with a core-stopped error.
+    let (tx, rx) = std::sync::mpsc::channel();
+    let engine2 = Arc::clone(&engine);
+    let t0 = std::time::Instant::now();
+    std::thread::spawn(move || {
+        let out = match engine2.execute("SELECT esuyo_wait_for_seq(999999999, 60000)") {
+            Ok(qr) => format!("Ok({qr:?})"),
+            Err(e) => format!("Err({e:?})"),
+        };
+        let _ = tx.send((t0.elapsed(), out));
+    });
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    runtime.shutdown().await;
+    assert!(
+        runtime.core_stopped(),
+        "#539: core must report stopped after shutdown (N=1)"
+    );
+    let (elapsed, out) = rx
+        .recv_timeout(Duration::from_secs(10))
+        .unwrap_or_else(|_| {
+            panic!(
+                "#539: esuyo_wait_for_seq did not end within 10 s on a stopped core \
+             (pre-fix shape burns the caller's 60 s timeout)"
+            )
+        });
+    eprintln!("539-sql: mid-wait stopped-core wait returned in {elapsed:?} out={out}");
+    assert!(
+        elapsed < Duration::from_secs(10),
+        "#539: stopped-core wait took {elapsed:?}"
+    );
+    assert!(
+        out.contains("core stopped"),
+        "#539: error must name the stopped core, got: {out}"
+    );
+    // A wait started after the stop ends the same way (N=2), and an
+    // already-applied seq still succeeds at once (applied wins).
+    let (tx, rx) = std::sync::mpsc::channel();
+    let engine3 = Arc::clone(&engine);
+    let t0 = std::time::Instant::now();
+    std::thread::spawn(move || {
+        let out = match engine3.execute("SELECT esuyo_wait_for_seq(999999999, 60000)") {
+            Ok(qr) => format!("Ok({qr:?})"),
+            Err(e) => format!("Err({e:?})"),
+        };
+        let _ = tx.send((t0.elapsed(), out));
+    });
+    let (elapsed, out) = rx
+        .recv_timeout(Duration::from_secs(10))
+        .unwrap_or_else(|_| {
+            panic!("#539: esuyo_wait_for_seq started on a stopped core did not end within 10 s")
+        });
+    eprintln!("539-sql: post-stop wait returned in {elapsed:?} out={out}");
+    assert!(
+        out.contains("core stopped"),
+        "#539: post-stop error must name the stopped core, got: {out}"
+    );
+    let reached = engine
+        .execute(&format!("SELECT esuyo_wait_for_seq({applied}, 1000)"))
+        .expect("#539: already-applied wait on stopped core");
+    assert!(
+        format!("{reached:?}").contains("Some(true)"),
+        "#539: already-applied seq must stay Bool(true), got {reached:?}"
+    );
+}
+
+/// #539 (same pattern): the pipeline waits that park on Raft-driven
+/// progress with only the statement cancel check — the barrier
+/// drain over stuck in-flight entries and a reserve whose counters
+/// are already seeded — must end promptly with a core-stopped
+/// error once the core stops, not wait forever / succeed into a
+/// dead pipeline. N=2 waits (barrier drain, seeded reserve).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn pipeline_waits_end_on_core_stopped_539() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let root = dir.path().join("data");
+    std::fs::create_dir_all(&root).expect("root");
+    let (engine, state) = make_engine_and_state(&root, 1);
+    engine.init_replication().expect("init replication");
+    let rcfg = RaftConfig {
+        raft_id: 1,
+        peers: vec![(1, "127.0.0.1:1".to_string())],
+        dial_overrides: BTreeMap::new(),
+        election_timeout_min_ms: 300,
+        election_timeout_max_ms: 600,
+        heartbeat_ms: 60,
+        read_mode: RaftReadMode::default(),
+        write_timeout_ms: 10_000,
+        secret: None,
+        faults: Arc::new(FaultControl::new()),
+    };
+    let runtime = start_raft_node(Arc::clone(&engine), Arc::clone(&state), rcfg)
+        .await
+        .expect("raft node starts");
+    let deadline = std::time::Instant::now() + Duration::from_secs(20);
+    while state.applied_seq() == 0 {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "#539: single node never applied its first entry"
+        );
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+    let date = Date::parse("2026.12.11").expect("date");
+    // Seed one counter and leave one entry in flight forever (no
+    // pipeline_complete): the barrier drain below can never drain
+    // it by progress alone.
+    let starts = runtime
+        .pipeline_reserve_cancellable(
+            &state,
+            &[("t539".to_string(), date, 1)],
+            &|_, _| Ok(0),
+            &|| Ok(()),
+        )
+        .expect("#539: seeded reserve on running core");
+    assert_eq!(starts, vec![0], "#539: seeded start row (N=1 reserve)");
+    runtime.shutdown().await;
+    assert!(
+        runtime.core_stopped(),
+        "#539: core must report stopped after shutdown (N=1)"
+    );
+    let mut failures: Vec<String> = Vec::new();
+    // Barrier drain over the stuck in-flight entry (N=1): bounded
+    // thread, must end with a core-stopped error within 10 s.
+    let (tx, rx) = std::sync::mpsc::channel();
+    let rt2 = Arc::clone(&runtime);
+    let state2 = Arc::clone(&state);
+    let t0 = std::time::Instant::now();
+    std::thread::spawn(move || {
+        let out = match rt2.pipeline_barrier_begin_cancellable(&state2, &|| Ok(())) {
+            Ok(_) => "Ok(barrier)".to_string(),
+            Err(e) => format!("Err({e:?})"),
+        };
+        let _ = tx.send((t0.elapsed(), out));
+    });
+    match rx.recv_timeout(Duration::from_secs(10)) {
+        Ok((elapsed, out)) => {
+            eprintln!("539-pipe: barrier drain returned in {elapsed:?} out={out}");
+            if !out.contains("core stopped") {
+                failures.push(format!("barrier drain must name stopped core, got: {out}"));
+            }
+        }
+        Err(_) => {
+            failures.push("barrier drain did not end within 10 s on a stopped core".to_string())
+        }
+    }
+    // Reserve with the counter already seeded (N=1): pre-fix this
+    // succeeds straight into the dead pipeline.
+    match runtime.pipeline_reserve_cancellable(
+        &state,
+        &[("t539".to_string(), date, 1)],
+        &|_, _| Ok(0),
+        &|| Ok(()),
+    ) {
+        Ok(starts) => failures.push(format!(
+            "seeded reserve on stopped core must error, got Ok({starts:?})"
+        )),
+        Err(e) => {
+            let out = format!("{e:?}");
+            eprintln!("539-pipe: seeded reserve out={out}");
+            if !out.contains("core stopped") {
+                failures.push(format!(
+                    "seeded reserve error must name stopped core, got: {out}"
+                ));
+            }
+        }
+    }
+    assert!(
+        failures.is_empty(),
+        "#539 pipeline waits on stopped core: {}",
+        failures.join("; ")
+    );
 }

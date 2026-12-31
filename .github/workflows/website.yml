@@ -49,7 +49,21 @@ jobs:
             type=sha
 
       # The Dockerfile builds the site and checks every page and internal link.
-      - uses: docker/build-push-action@v7
+      - id: publish
+        uses: docker/build-push-action@v7
+        continue-on-error: true
+        with:
+          context: docs
+          platforms: linux/amd64,linux/arm64
+          push: ${{ env.PUBLISH == 'true' }}
+          tags: ${{ steps.meta.outputs.tags }}
+          labels: ${{ steps.meta.outputs.labels }}
+          cache-from: type=gha
+          cache-to: type=gha,mode=max
+
+      # The registry sometimes rejects an upload ("blob unknown"); try once more.
+      - if: steps.publish.outcome == 'failure'
+        uses: docker/build-push-action@v7
         with:
           context: docs
           platforms: linux/amd64,linux/arm64

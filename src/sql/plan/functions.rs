@@ -1408,6 +1408,46 @@ impl<'a> ExprPlanner<'a> {
             }
             "__json_exists" | "__json_exists_any" | "__json_exists_all" | "__json_contains" => {
                 arity((2, 2))?;
+                // PostgreSQL: `jsonb ? text` only — a non-text right
+                // operand is "operator does not exist" (42883), not a
+                // coercion of the operand to text. `?|`/`?&` take
+                // text[]; a scalar non-text operand is refused here
+                // too (a text scalar fails later, as in PostgreSQL).
+                if name != "__json_contains" {
+                    let rhs_ty = arg_tys[1];
+                    let bad = if name == "__json_exists" {
+                        !matches!(
+                            rhs_ty,
+                            SqlType::Text
+                                | SqlType::Symbol
+                                | SqlType::TypedText(_, _)
+                                | SqlType::Null
+                        )
+                    } else {
+                        matches!(
+                            rhs_ty,
+                            SqlType::Short
+                                | SqlType::Int
+                                | SqlType::Long
+                                | SqlType::Float
+                                | SqlType::Real
+                                | SqlType::Bool
+                                | SqlType::Numeric(_)
+                        )
+                    };
+                    if bad {
+                        return Err(Error::UndefinedFunction(format!(
+                            "operator does not exist: jsonb {op} {rhs_ty}",
+                            op = if name == "__json_exists" {
+                                "?"
+                            } else if name == "__json_exists_any" {
+                                "?|"
+                            } else {
+                                "?&"
+                            }
+                        )));
+                    }
+                }
                 SqlType::Bool
             }
             "__json_get_path" => {
@@ -1585,8 +1625,9 @@ impl<'a> ExprPlanner<'a> {
                     ));
                 } else if arg_tys[1] == SqlType::Text && arg_tys.len() == 2 {
                     // PostgreSQL: date_trunc(unknown, unknown) is not
-                    // unique (timestamp vs timestamptz overloads).
-                    return Err(Error::UndefinedFunction(
+                    // unique (timestamp vs timestamptz overloads) —
+                    // 42725 (ambiguous_function), #653.
+                    return Err(Error::AmbiguousFunction(
                         "function date_trunc(unknown, unknown) is not unique".into(),
                     ));
                 } else if arg_tys.len() == 3 && !is_textish(arg_tys[2]) {
@@ -2168,6 +2209,16 @@ impl<'a> ExprPlanner<'a> {
                 arity((2, 2))?;
                 require_numeric(arg_tys[0], name)?;
                 require_numeric(arg_tys[1], name)?;
+                // PostgreSQL div/mod exist only for integer and
+                // numeric arguments (42883 for float8/real operands).
+                if matches!(arg_tys[0], SqlType::Float | SqlType::Real)
+                    || matches!(arg_tys[1], SqlType::Float | SqlType::Real)
+                {
+                    return Err(Error::UndefinedFunction(format!(
+                        "function {name}({}, {}) does not exist",
+                        arg_tys[0], arg_tys[1]
+                    )));
+                }
                 if arg_tys[0].is_integer() && arg_tys[1].is_integer() {
                     SqlType::Long
                 } else if matches!(arg_tys[0], SqlType::Numeric(_))
@@ -2321,8 +2372,9 @@ impl<'a> ExprPlanner<'a> {
                 arity((2, 2))?;
                 if arg_tys[0] == SqlType::Text {
                     // PostgreSQL: to_char(unknown, unknown) is not
-                    // unique across its many overloads (#630).
-                    return Err(Error::UndefinedFunction(
+                    // unique across its many overloads (#630) —
+                    // 42725 (ambiguous_function), #653.
+                    return Err(Error::AmbiguousFunction(
                         "function to_char(unknown, unknown) is not unique".into(),
                     ));
                 }

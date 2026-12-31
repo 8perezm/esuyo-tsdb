@@ -24,7 +24,8 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpStream;
 
 use super::backend::{
-    filter_options, BackendConn, BackendStartParams, CopyPump, PumpError, ReplayError,
+    filter_options, parse_error_fields, BackendConn, BackendStartParams, CopyPump, PumpError,
+    ReplayError,
 };
 use super::classify::{
     classify_one, detect_virtual, extract_hint, session_authorization_target, split_statements,
@@ -306,6 +307,73 @@ struct BatchPlan {
     /// DEALLOCATE in the same batch will remove (the backend
     /// answers 26000 for a DEALLOCATE of a missing name).
     dealloc_executes: Vec<(usize, Option<String>)>,
+    /// Session-state effects of the statements this batch EXECUTES,
+    /// in wire order (#681): collected at plan time but applied to
+    /// the session only when the attempt completes without an
+    /// error (mirroring `confirm`), so a failed, rolled-back or
+    /// never-executed SET is never replayed to other backends.
+    session_events: Vec<SessionEvent>,
+}
+
+/// One executed statement's effect on gateway session SET state
+/// (#681), in execution order within its batch.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum SessionEvent {
+    /// BEGIN / START TRANSACTION: a transaction opens.
+    Begin,
+    /// COMMIT / END: pending in-transaction SETs become session SETs.
+    Commit,
+    /// ROLLBACK (full): pending in-transaction SETs are discarded.
+    Rollback,
+    /// A replayable session SET/RESET executed outside a transaction.
+    SessionSet(String),
+    /// A replayable session SET/RESET executed inside a transaction:
+    /// held in `Session::pending_tx_sets` until COMMIT/ROLLBACK.
+    TxSet(String),
+    /// DISCARD ALL executed successfully: forgets all recorded SETs.
+    DiscardAll,
+    /// SAVEPOINT `<name>`: snapshot of the pending SETs.
+    Savepoint(String),
+    /// RELEASE [SAVEPOINT] `<name>`: drops that snapshot (and later).
+    ReleaseSavepoint(String),
+    /// ROLLBACK TO [SAVEPOINT] `<name>`: pending SETs revert to the
+    /// savepoint snapshot.
+    RollbackToSavepoint(String),
+}
+
+/// Replayable session-state effect of one SQL statement (#681):
+/// `Some(Set(sql))` for a session-level SET/RESET (or a literal
+/// `set_config(..., false)` rewritten as one), `Some(DiscardAll)`
+/// for `DISCARD ALL`, `None` for everything else — including
+/// `SET LOCAL`, which is transaction-local by definition and must
+/// never be replayed as session state onto another backend.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum SessionSetEffect {
+    Set(String),
+    DiscardAll,
+}
+
+/// Why syncing recorded session SETs onto a backend failed (#681):
+/// a SQL-level refusal is surfaced to the client (the backend is
+/// alive but rejects the replay), a transport failure discards the
+/// backend connection as before. Neither is silently ignored, and
+/// the applied count only ever advances past SETs the backend
+/// actually accepted.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum SyncSetsError {
+    Transport,
+    Rejected { code: String, message: String },
+}
+
+/// The first `ErrorResponse` in an internal query's messages, as
+/// `(sqlstate, message)`. `internal_simple_query` returns SQL
+/// errors as messages inside `Ok(..)`, so replay loops must look
+/// for one explicitly — treating `Ok` as applied was the silent
+/// divergence behind #681.
+fn replay_sql_error(msgs: &[(u8, Vec<u8>)]) -> Option<(String, String)> {
+    msgs.iter()
+        .find(|(tag, _)| *tag == b'E')
+        .map(|(_, payload)| parse_error_fields(payload))
 }
 
 fn hash_str(s: &str) -> u64 {
@@ -472,7 +540,24 @@ struct Session {
     /// Raw SQL of session SETs to replay onto backend connections.
     /// Append-only (consecutive duplicates coalesced): replay order
     /// must end at the client's latest value for every parameter.
+    /// Entries land here ONLY after a backend accepted the SET
+    /// (outside a transaction, or via COMMIT) — see
+    /// `apply_session_events` (#681).
     session_sets: Vec<String>,
+    /// Session SETs accepted inside the currently open transaction,
+    /// in order. They become session SETs on COMMIT and are
+    /// discarded on ROLLBACK (#681); while the transaction is open
+    /// they are never replayed anywhere (the transaction is pinned
+    /// to the backend that accepted them).
+    pending_tx_sets: Vec<String>,
+    /// `(savepoint name, pending_tx_sets snapshot)` stack for the
+    /// open transaction (#681), in creation order.
+    tx_savepoints: Vec<(String, Vec<String>)>,
+    /// Gateway-side belief that an explicit transaction is open,
+    /// fed by executed BEGIN/COMMIT/ROLLBACK events — including
+    /// Flush-terminated batches whose ReadyForQuery (and thus
+    /// `tx_status`) has not been seen yet.
+    tx_open: bool,
     /// Per-backend count of `session_sets` already applied on that
     /// backend connection (Phase 7e). Fresh connections replay all
     /// recorded sets in `get_backend`; already-connected backends
@@ -645,7 +730,15 @@ impl Session {
                     .internal_simple_query(&sql, Duration::from_secs(5))
                     .await
                 {
-                    Ok(_) => {}
+                    Ok(msgs) => {
+                        // SQL refusals arrive as an ErrorResponse
+                        // inside Ok(..): fail closed on them too.
+                        if let Some((code, message)) = replay_sql_error(&msgs) {
+                            return Err(GwError::Protocol(format!(
+                                "backend refused session authorization for role {user:?} ({code}): {message}"
+                            )));
+                        }
+                    }
                     Err(GwError::Closed) | Err(GwError::Io(_)) => {
                         return Err(GwError::Closed);
                     }
@@ -657,17 +750,39 @@ impl Session {
                 }
             }
         }
-        // Replay session SETs recorded from the client.
+        // Replay session SETs recorded from the client. A refusal
+        // is NOT ignored (#681): every recorded SET was accepted by
+        // a backend of this cluster before it was recorded, so a
+        // backend rejecting the replay means this connection's
+        // session state would silently diverge from the client's.
+        // Fail the connect instead (the caller treats it like other
+        // backend failures and the client sees an error / retry).
         for sql in &sets {
             match conn
                 .internal_simple_query(sql, Duration::from_secs(5))
                 .await
             {
-                Ok(_) => {}
+                Ok(msgs) => {
+                    if let Some((code, message)) = replay_sql_error(&msgs) {
+                        crate::log_line!(
+                            "[gateway] session SET replay refused on fresh backend node {node} ({code}): {message} sql={sql}"
+                        );
+                        return Err(GwError::Protocol(format!(
+                            "session SET replay refused on node {node} ({code}): {message}"
+                        )));
+                    }
+                }
                 Err(GwError::Closed) | Err(GwError::Io(_)) => {
                     return Err(GwError::Closed);
                 }
-                Err(_) => { /* SQL-level refusal: ignore, best effort */ }
+                Err(e) => {
+                    crate::log_line!(
+                        "[gateway] session SET replay failed on fresh backend node {node}: {e} sql={sql}"
+                    );
+                    return Err(GwError::Protocol(format!(
+                        "session SET replay failed on node {node}: {e}"
+                    )));
+                }
             }
         }
         // A fresh physical connection has an empty statement store:
@@ -680,22 +795,48 @@ impl Session {
 
     /// Apply any recorded session SETs this backend connection has
     /// not seen yet (in record order), before a client batch runs on
-    /// it. `Err(())` = transport failure (caller treats the attempt
-    /// as transport-failed before anything was forwarded).
-    async fn sync_session_sets(&mut self, node: usize, conn: &mut BackendConn) -> Result<(), ()> {
+    /// it. The applied count advances only past SETs this backend
+    /// accepted (#681): a SQL refusal returns
+    /// `SyncSetsError::Rejected` (surfaced to the client by the
+    /// caller; the batch was never forwarded), a transport failure
+    /// `SyncSetsError::Transport`. Neither is silently ignored.
+    async fn sync_session_sets(
+        &mut self,
+        node: usize,
+        conn: &mut BackendConn,
+    ) -> Result<(), SyncSetsError> {
         let applied = self.backend_sets_applied.get(&node).copied().unwrap_or(0);
         if applied >= self.session_sets.len() {
             return Ok(());
         }
         let tail: Vec<String> = self.session_sets[applied..].to_vec();
+        let mut done = 0usize;
         for sql in &tail {
             match conn
                 .internal_simple_query(sql, Duration::from_secs(5))
                 .await
             {
-                Ok(_) => {}
-                Err(GwError::Closed) | Err(GwError::Io(_)) => return Err(()),
-                Err(_) => { /* SQL-level refusal: ignore, best effort (as connect replay) */ }
+                Ok(msgs) => {
+                    if let Some((code, message)) = replay_sql_error(&msgs) {
+                        self.backend_sets_applied.insert(node, applied + done);
+                        crate::log_line!(
+                            "[gateway] session SET replay refused on node {node} ({code}): {message} sql={sql}"
+                        );
+                        return Err(SyncSetsError::Rejected { code, message });
+                    }
+                    done += 1;
+                }
+                Err(GwError::Closed) | Err(GwError::Io(_)) => {
+                    self.backend_sets_applied.insert(node, applied + done);
+                    return Err(SyncSetsError::Transport);
+                }
+                Err(e) => {
+                    self.backend_sets_applied.insert(node, applied + done);
+                    crate::log_line!(
+                        "[gateway] session SET replay failed on node {node}: {e} sql={sql}"
+                    );
+                    return Err(SyncSetsError::Transport);
+                }
             }
         }
         let total = self.session_sets.len();
@@ -1513,6 +1654,9 @@ pub async fn handle_connection(
         consistency,
         last_write_seq: 0,
         session_sets: Vec::new(),
+        pending_tx_sets: Vec::new(),
+        tx_savepoints: Vec::new(),
+        tx_open: false,
         backend_sets_applied: HashMap::new(),
         start_params: BackendStartParams {
             database: params.database.clone(),
@@ -1776,7 +1920,7 @@ impl Session {
             // identity to its session login user, which the FLOOR
             // application rebased to this client — never to the
             // backend user — and the recorded session SETs are
-            // cleared in `record_session_set`.
+            // cleared when the batch succeeds (`DiscardAll` event).
             SessionAuthorization::DiscardAll => None,
             SessionAuthorization::DefaultRestore => {
                 if self.cfg.backend_user.eq_ignore_ascii_case(&client_user) {
@@ -1793,23 +1937,27 @@ impl Session {
         }
     }
 
-    fn record_session_set(&mut self, sql: &str) {
-        let trimmed = sql.trim().trim_end_matches(';').trim();
+    /// Pure extraction of one statement's replayable session-state
+    /// effect (#681; replaces the old plan-time `record_session_set`
+    /// mutation). The caller decides, from the statement's execution
+    /// context, whether the effect is session-level or
+    /// transaction-pending, and applies it only on batch success.
+    fn session_set_effect(sql: &str) -> Option<SessionSetEffect> {
+        let trimmed = strip_leading_comments(sql)
+            .trim()
+            .trim_end_matches(';')
+            .trim();
         if trimmed.is_empty() {
-            return;
+            return None;
         }
         // `DISCARD ALL` forgets every recorded session SET (the
-        // backend discards them too) and resets the per-backend
-        // applied counts so a later SET replays from the start.
+        // backend discards them too); applied via the DiscardAll
+        // event, which also resets the per-backend applied counts.
         if matches!(
             crate::sql::roles::session_authorization_form(trimmed),
             Ok(Some(crate::sql::roles::SsaForm::DiscardAll))
         ) {
-            self.session_sets.clear();
-            for applied in self.backend_sets_applied.values_mut() {
-                *applied = 0;
-            }
-            return;
+            return Some(SessionSetEffect::DiscardAll);
         }
         // A literal `SELECT set_config('name', 'value', false)` is
         // session state too (#176): record it as the equivalent SET
@@ -1818,14 +1966,7 @@ impl Session {
         // are not replayable and are skipped.
         if let Some((name, value)) = parse_literal_set_config(trimmed) {
             let synthetic = format!("SET {} = '{}'", name, value.replace('\'', "''"));
-            if !self
-                .session_sets
-                .last()
-                .is_some_and(|s| s.eq_ignore_ascii_case(&synthetic))
-            {
-                self.session_sets.push(synthetic);
-            }
-            return;
+            return Some(SessionSetEffect::Set(synthetic));
         }
         // Only SET/RESET carry replayable session state. DISCARD /
         // DEALLOCATE are recorded nowhere: replaying DISCARD ALL
@@ -1837,7 +1978,7 @@ impl Session {
             .unwrap_or(trimmed.len());
         let word = &trimmed[..word_end];
         if !word.eq_ignore_ascii_case("SET") && !word.eq_ignore_ascii_case("RESET") {
-            return;
+            return None;
         }
         // Identity statements are owned by the gateway (it applies
         // the authenticated role itself via SET SESSION AUTHORIZATION
@@ -1851,8 +1992,8 @@ impl Session {
         // flags, or cannot reduce to one exact form, is never
         // recorded.
         match crate::sql::roles::session_authorization_form(trimmed) {
-            Ok(Some(_)) => return,
-            Err(()) => return,
+            Ok(Some(_)) => return None,
+            Err(()) => return None,
             Ok(None) => {}
         }
         {
@@ -1861,21 +2002,194 @@ impl Session {
                 .find(|c: char| !(c.is_ascii_alphabetic() || c == '_'))
                 .unwrap_or(rest.len());
             let second = &rest[..rest_end];
-            if second.eq_ignore_ascii_case("role") || second.eq_ignore_ascii_case("session") {
-                return;
+            // `SET LOCAL ...` is transaction-local (#681): it must
+            // never be replayed as session state onto another
+            // backend (outside a transaction it is a no-op there,
+            // inside one it would corrupt that transaction's
+            // scoping). ROLE/SESSION forms are the gateway's own
+            // identity handling, as before.
+            if second.eq_ignore_ascii_case("role")
+                || second.eq_ignore_ascii_case("session")
+                || second.eq_ignore_ascii_case("local")
+            {
+                return None;
             }
         }
-        // Append-only, coalescing only *consecutive* duplicates:
-        // SET x='a'; SET x='b'; SET x='a' must replay ending at 'a',
-        // which the old anywhere-dedup broke ('a' was dropped).
-        if self
-            .session_sets
-            .last()
-            .is_some_and(|s| s.eq_ignore_ascii_case(trimmed))
-        {
+        Some(SessionSetEffect::Set(trimmed.to_string()))
+    }
+
+    /// Note one EXECUTED statement's session-state effect (#681),
+    /// updating the simulated in-transaction flag in wire order.
+    /// Called from `plan_batch` for simple-Query pieces and for
+    /// extended-protocol Executes (never for a bare Parse, which
+    /// has not run anything). The collected events are applied by
+    /// `apply_session_events` only on a fully successful attempt.
+    fn note_executed_stmt(events: &mut Vec<SessionEvent>, in_tx: &mut bool, sql: &str) {
+        fn first_word(s: &str) -> &str {
+            let end = s
+                .find(|c: char| !(c.is_ascii_alphabetic() || c == '_'))
+                .unwrap_or(s.len());
+            &s[..end]
+        }
+        fn word_at(s: &str, n: usize) -> String {
+            s.split_whitespace()
+                .nth(n)
+                .unwrap_or("")
+                .trim_end_matches(';')
+                .trim_matches('"')
+                .to_string()
+        }
+        let stripped = strip_leading_comments(sql);
+        let first = first_word(stripped);
+        if first.eq_ignore_ascii_case("BEGIN") {
+            events.push(SessionEvent::Begin);
+            *in_tx = true;
             return;
         }
-        self.session_sets.push(trimmed.to_string());
+        if first.eq_ignore_ascii_case("START")
+            && first_word(stripped.trim_start()[5..].trim_start())
+                .eq_ignore_ascii_case("TRANSACTION")
+        {
+            events.push(SessionEvent::Begin);
+            *in_tx = true;
+            return;
+        }
+        if first.eq_ignore_ascii_case("COMMIT") || first.eq_ignore_ascii_case("END") {
+            events.push(SessionEvent::Commit);
+            *in_tx = false;
+            return;
+        }
+        if first.eq_ignore_ascii_case("ROLLBACK") {
+            if first_word(stripped.trim_start()[8..].trim_start()).eq_ignore_ascii_case("TO") {
+                // ROLLBACK TO [SAVEPOINT] <name>: stays in the tx.
+                let mut name = word_at(stripped, 2);
+                if name.eq_ignore_ascii_case("SAVEPOINT") {
+                    name = word_at(stripped, 3);
+                }
+                if !name.is_empty() {
+                    events.push(SessionEvent::RollbackToSavepoint(name));
+                }
+            } else {
+                events.push(SessionEvent::Rollback);
+                *in_tx = false;
+            }
+            return;
+        }
+        if first.eq_ignore_ascii_case("SAVEPOINT") {
+            let name = word_at(stripped, 1);
+            if !name.is_empty() {
+                events.push(SessionEvent::Savepoint(name));
+            }
+            return;
+        }
+        if first.eq_ignore_ascii_case("RELEASE") {
+            let mut name = word_at(stripped, 1);
+            if name.eq_ignore_ascii_case("SAVEPOINT") {
+                name = word_at(stripped, 2);
+            }
+            if !name.is_empty() {
+                events.push(SessionEvent::ReleaseSavepoint(name));
+            }
+            return;
+        }
+        // Only SET/RESET/DISCARD can carry a replayable effect, and
+        // a SELECT only via a literal session-level set_config —
+        // gate on the first word so the hot Execute path (prepared
+        // SELECT/INSERT/UPDATE) pays only a first-word scan (#681
+        // speed gate).
+        let effect = if first.eq_ignore_ascii_case("SET")
+            || first.eq_ignore_ascii_case("RESET")
+            || first.eq_ignore_ascii_case("DISCARD")
+        {
+            Self::session_set_effect(sql)
+        } else if first.eq_ignore_ascii_case("SELECT") {
+            parse_literal_set_config(stripped.trim().trim_end_matches(';').trim()).map(
+                |(name, value)| {
+                    SessionSetEffect::Set(format!("SET {} = '{}'", name, value.replace('\'', "''")))
+                },
+            )
+        } else {
+            None
+        };
+        match effect {
+            Some(SessionSetEffect::DiscardAll) => events.push(SessionEvent::DiscardAll),
+            Some(SessionSetEffect::Set(synthetic)) => {
+                if *in_tx {
+                    events.push(SessionEvent::TxSet(synthetic));
+                } else {
+                    events.push(SessionEvent::SessionSet(synthetic));
+                }
+            }
+            None => {}
+        }
+    }
+
+    /// Apply one successful batch's session-state events (#681), in
+    /// execution order. Called from the attempt success path only
+    /// when the backend sent no ErrorResponse — the same gate as
+    /// the #654 statement confirms — so a SET the backend rejected
+    /// or rolled back never reaches `session_sets`.
+    fn apply_session_events(&mut self, events: &[SessionEvent]) {
+        fn push_set(list: &mut Vec<String>, sql: String) {
+            // Append-only, coalescing only *consecutive* duplicates:
+            // SET x='a'; SET x='b'; SET x='a' must replay ending at
+            // 'a', which an anywhere-dedup would break.
+            if !list.last().is_some_and(|s| s.eq_ignore_ascii_case(&sql)) {
+                list.push(sql);
+            }
+        }
+        for event in events {
+            match event {
+                SessionEvent::Begin => self.tx_open = true,
+                SessionEvent::Commit => {
+                    let pending = std::mem::take(&mut self.pending_tx_sets);
+                    for sql in pending {
+                        push_set(&mut self.session_sets, sql);
+                    }
+                    self.tx_savepoints.clear();
+                    self.tx_open = false;
+                }
+                SessionEvent::Rollback => {
+                    self.pending_tx_sets.clear();
+                    self.tx_savepoints.clear();
+                    self.tx_open = false;
+                }
+                SessionEvent::SessionSet(sql) => push_set(&mut self.session_sets, sql.clone()),
+                SessionEvent::TxSet(sql) => push_set(&mut self.pending_tx_sets, sql.clone()),
+                SessionEvent::DiscardAll => {
+                    self.session_sets.clear();
+                    self.pending_tx_sets.clear();
+                    self.tx_savepoints.clear();
+                    for applied in self.backend_sets_applied.values_mut() {
+                        *applied = 0;
+                    }
+                }
+                SessionEvent::Savepoint(name) => {
+                    self.tx_savepoints
+                        .push((name.clone(), self.pending_tx_sets.clone()));
+                }
+                SessionEvent::ReleaseSavepoint(name) => {
+                    if let Some(pos) = self
+                        .tx_savepoints
+                        .iter()
+                        .rposition(|(n, _)| n.eq_ignore_ascii_case(name))
+                    {
+                        self.tx_savepoints.truncate(pos);
+                    }
+                }
+                SessionEvent::RollbackToSavepoint(name) => {
+                    if let Some(pos) = self
+                        .tx_savepoints
+                        .iter()
+                        .rposition(|(n, _)| n.eq_ignore_ascii_case(name))
+                    {
+                        let snapshot = self.tx_savepoints[pos].1.clone();
+                        self.pending_tx_sets = snapshot;
+                        self.tx_savepoints.truncate(pos + 1);
+                    }
+                }
+            }
+        }
     }
 
     /// #654 round 4 (advice step 5): forget everything — clear
@@ -1916,6 +2230,12 @@ impl Session {
         // Parse of the same name duplicates the first even though
         // the first insert is what put the name in the registry.
         let mut parsed_in_batch: HashSet<String> = HashSet::new();
+        // Simulated in-transaction flag for session-event
+        // categorisation (#681): starts from the gateway's view
+        // (an open tx may not have produced a ReadyForQuery yet on
+        // Flush-terminated batches) and follows executed
+        // BEGIN/COMMIT/ROLLBACK statements in wire order.
+        let mut sim_in_tx = self.tx_open || self.tx_status != b'I';
 
         for (msg_idx, msg) in msgs.iter().enumerate() {
             match msg.tag {
@@ -1957,13 +2277,11 @@ impl Session {
                             parsed_in_batch.insert(name.clone());
                         }
                         if !confirmed_dup && !same_batch_dup {
-                            if virtual_kind.is_none()
-                                && (matches!(class, Class::Session)
-                                    || (query.len() < 512
-                                        && query.to_ascii_lowercase().contains("set_config")))
-                            {
-                                self.record_session_set(&query);
-                            }
+                            // No session-SET recording here (#681): a
+                            // Parse has not executed anything. The
+                            // SET (if any) is noted when a later
+                            // Execute of this statement actually runs
+                            // it, and applied only on batch success.
                             let invalidation = stmt_invalidation(&query);
                             let qhash = hash_str(&query);
                             self.statements.insert(
@@ -2128,6 +2446,26 @@ impl Session {
                             {
                                 plan.confirm.push((stmt_name.clone(), portal_hash));
                             }
+                            // #681: an Execute is where a prepared
+                            // statement actually runs, so this is the
+                            // point its session-state effect (SET,
+                            // BEGIN/COMMIT/ROLLBACK, savepoints) is
+                            // noted — applied only if the whole
+                            // attempt succeeds. Virtual statements
+                            // are answered by the gateway itself and
+                            // never reach a backend.
+                            if !executed_sql.is_empty()
+                                && self
+                                    .statements
+                                    .get(&stmt_name)
+                                    .is_none_or(|r| r.virtual_kind.is_none())
+                            {
+                                Self::note_executed_stmt(
+                                    &mut plan.session_events,
+                                    &mut sim_in_tx,
+                                    &executed_sql,
+                                );
+                            }
                         }
                         match self.statements.get(&stmt_name) {
                             Some(rec) => {
@@ -2195,12 +2533,17 @@ impl Session {
                         if matches!(c, Class::Write | Class::Begin { read_only: false }) {
                             saw_write = true;
                         }
-                        if virtual_kind.is_none()
-                            && (matches!(c, Class::Session)
-                                || (piece.len() < 512
-                                    && piece.to_ascii_lowercase().contains("set_config")))
-                        {
-                            self.record_session_set(piece);
+                        if virtual_kind.is_none() {
+                            // #681: note the piece's session effect
+                            // (SET/tx control/savepoint) in order;
+                            // applied only on a fully successful
+                            // attempt, categorised by the simulated
+                            // transaction state at this piece.
+                            Self::note_executed_stmt(
+                                &mut plan.session_events,
+                                &mut sim_in_tx,
+                                piece,
+                            );
                         }
                         if let Some(eff) = stmt_invalidation(piece) {
                             self.apply_stmt_invalidation(&eff);
@@ -2838,14 +3181,27 @@ impl Session {
         // predate SETs recorded since it was established. Apply the
         // missing tail, in order, before the client batch runs here —
         // for every batch, whatever backend serves it.
-        if self.sync_session_sets(node, &mut conn).await.is_err() {
-            self.cluster.mark_unhealthy(node).await;
-            self.discard_backend(node, conn).await;
-            self.backend_stmt_hashes.remove(&node);
-            return AttemptOutcome::TransportFailed {
-                forwarded: false,
-                sent: false,
-            };
+        match self.sync_session_sets(node, &mut conn).await {
+            Ok(()) => {}
+            Err(SyncSetsError::Rejected { code, message }) => {
+                // The backend is alive but refused a recorded
+                // session SET (#681): the batch was never sent, so
+                // surface the backend's own error (the caller may
+                // retry unpinned batches on the leader) instead of
+                // running the batch with diverged session state.
+                self.discard_backend(node, conn).await;
+                self.backend_stmt_hashes.remove(&node);
+                return AttemptOutcome::ReplayFailed { code, message };
+            }
+            Err(SyncSetsError::Transport) => {
+                self.cluster.mark_unhealthy(node).await;
+                self.discard_backend(node, conn).await;
+                self.backend_stmt_hashes.remove(&node);
+                return AttemptOutcome::TransportFailed {
+                    forwarded: false,
+                    sent: false,
+                };
+            }
         }
         // Cancel forwarding target for the duration of the batch.
         {
@@ -3121,6 +3477,26 @@ impl Session {
                             }
                         }
                     }
+                    // #681: only now — the backend completed the
+                    // batch with no ErrorResponse — do this batch's
+                    // session SETs become recorded session state
+                    // (in-transaction SETs stay pending until
+                    // COMMIT, and vanish on ROLLBACK).
+                    self.apply_session_events(&plan.session_events);
+                    if batch_sync_terminated(msgs) {
+                        // A ReadyForQuery was relayed for this batch,
+                        // so tx_status is current: reconcile the
+                        // event-fed belief with it (covers a
+                        // transaction ended without an explicit
+                        // COMMIT/ROLLBACK statement).
+                        if self.tx_status == b'I' {
+                            self.pending_tx_sets.clear();
+                            self.tx_savepoints.clear();
+                            self.tx_open = false;
+                        } else {
+                            self.tx_open = true;
+                        }
+                    }
                 }
                 // Pessimistically forget statements this batch may
                 // have removed on this backend (Close / DEALLOCATE /
@@ -3139,8 +3515,9 @@ impl Session {
                         }
                     }
                 }
-                // The batch's own session SETs (recorded at plan time
-                // and synced above) are applied on this backend.
+                // The batch's own session SETs (applied above on
+                // success, #681; the pre-batch tail was synced
+                // before forwarding) are in effect on this backend.
                 let total = self.session_sets.len();
                 self.backend_sets_applied.insert(node, total);
                 // Bindings made by this batch live on this node
@@ -3602,6 +3979,13 @@ impl Session {
                     // Terminal failure for this batch.
                     if self.tx_pin == Some(node) {
                         self.tx_pin = None;
+                        // The pinned backend (and its transaction)
+                        // is gone (#681): pending in-transaction
+                        // SETs must not be merged by a later COMMIT
+                        // routed to a different backend.
+                        self.pending_tx_sets.clear();
+                        self.tx_savepoints.clear();
+                        self.tx_open = false;
                     }
                     if self.listen_pin == Some(node) {
                         self.listen_pin = None;
@@ -3863,6 +4247,249 @@ mod tests {
             }
         }
         eprintln!("fuzz176 N={N} seed={SEED:#x} some={some_count}");
+    }
+
+    // ---- #681: session SETs are recorded only after acceptance ----
+
+    fn gw681_session() -> Session {
+        let cfg = GatewayConfig::default();
+        let cluster = ClusterState::new(cfg.clone());
+        Session {
+            cluster,
+            cfg: std::sync::Arc::new(cfg),
+            registry: std::sync::Arc::new(tokio::sync::Mutex::new(HashMap::new())),
+            backends: HashMap::new(),
+            backend_stmt_hashes: HashMap::new(),
+            statements: HashMap::new(),
+            portals: HashMap::new(),
+            tx_status: b'I',
+            tx_pin: None,
+            listen_pin: None,
+            listen_lost: false,
+            consistency: Consistency::ReadYourWrites,
+            last_write_seq: 0,
+            session_sets: Vec::new(),
+            pending_tx_sets: Vec::new(),
+            tx_savepoints: Vec::new(),
+            tx_open: false,
+            backend_sets_applied: HashMap::new(),
+            start_params: BackendStartParams::default(),
+            pid: 681,
+            secret: 681,
+            spread_counter: 0,
+            attempt_saw_error: false,
+            awaiting_sync: None,
+            pending_sync_virtual: false,
+            auth_user: None,
+            read_only_role: false,
+        }
+    }
+
+    fn gw681_cstr(s: &str) -> Vec<u8> {
+        let mut v = s.as_bytes().to_vec();
+        v.push(0);
+        v
+    }
+
+    fn gw681_msg(tag: u8, payload: Vec<u8>) -> FrontendMsg {
+        let raw = proto::frame_bytes(tag, &payload);
+        FrontendMsg { tag, payload, raw }
+    }
+
+    fn gw681_q(sql: &str) -> FrontendMsg {
+        gw681_msg(b'Q', gw681_cstr(sql))
+    }
+
+    /// Plan one batch and apply its events as a fully successful
+    /// attempt would (the success gate itself is covered by the
+    /// live-cluster integration test).
+    fn gw681_applied(session: &mut Session, msgs: &[FrontendMsg]) -> BatchPlan {
+        let plan = session.plan_batch(msgs);
+        session.apply_session_events(&plan.session_events);
+        plan
+    }
+
+    #[test]
+    fn gw681_plan_records_nothing_until_success_applies_it() {
+        let mut s = gw681_session();
+        let plan = s.plan_batch(&[gw681_q("SET application_name = 'x681'")]);
+        assert!(s.session_sets.is_empty(), "plan must not record: {plan:?}");
+        assert!(s.pending_tx_sets.is_empty());
+        assert_eq!(
+            plan.session_events,
+            vec![SessionEvent::SessionSet(
+                "SET application_name = 'x681'".to_string()
+            )]
+        );
+        // A failed batch is exactly this: events never applied.
+        let mut failed = gw681_session();
+        let _ = failed.plan_batch(&[gw681_q("SET application_name = 'x681'")]);
+        assert!(
+            failed.session_sets.is_empty(),
+            "rejected batch recorded a SET"
+        );
+        s.apply_session_events(&plan.session_events);
+        assert_eq!(s.session_sets, ["SET application_name = 'x681'"]);
+    }
+
+    #[test]
+    fn gw681_set_local_is_never_session_state() {
+        let mut s = gw681_session();
+        let plan = gw681_applied(&mut s, &[gw681_q("SET LOCAL application_name = 'loc681'")]);
+        assert!(plan.session_events.is_empty(), "{plan:?}");
+        assert!(s.session_sets.is_empty() && s.pending_tx_sets.is_empty());
+        // Inside a transaction SET LOCAL must not become a pending
+        // session SET either (it reverts at COMMIT by itself).
+        gw681_applied(&mut s, &[gw681_q("BEGIN")]);
+        let plan = gw681_applied(&mut s, &[gw681_q("SET LOCAL application_name = 'loc681'")]);
+        assert!(plan.session_events.is_empty(), "{plan:?}");
+        assert!(s.pending_tx_sets.is_empty());
+        gw681_applied(&mut s, &[gw681_q("COMMIT")]);
+        assert!(s.session_sets.is_empty());
+    }
+
+    #[test]
+    fn gw681_rollback_discards_and_commit_merges_pending_sets() {
+        let mut s = gw681_session();
+        gw681_applied(&mut s, &[gw681_q("SET application_name = 'base681'")]);
+        gw681_applied(&mut s, &[gw681_q("BEGIN")]);
+        gw681_applied(&mut s, &[gw681_q("SET application_name = 'tx681'")]);
+        assert!(
+            s.session_sets.iter().all(|x| !x.contains("tx681")),
+            "{:?}",
+            s.session_sets
+        );
+        assert_eq!(s.pending_tx_sets, ["SET application_name = 'tx681'"]);
+        gw681_applied(&mut s, &[gw681_q("ROLLBACK")]);
+        assert!(s.pending_tx_sets.is_empty());
+        assert_eq!(s.session_sets, ["SET application_name = 'base681'"]);
+        // Same shape, committed this time: the tx SET merges in order.
+        gw681_applied(&mut s, &[gw681_q("BEGIN")]);
+        gw681_applied(&mut s, &[gw681_q("SET application_name = 'tx681'")]);
+        gw681_applied(&mut s, &[gw681_q("COMMIT")]);
+        assert_eq!(
+            s.session_sets,
+            [
+                "SET application_name = 'base681'",
+                "SET application_name = 'tx681'"
+            ]
+        );
+        assert!(s.pending_tx_sets.is_empty() && !s.tx_open);
+    }
+
+    #[test]
+    fn gw681_parse_without_execute_records_nothing() {
+        let mut s = gw681_session();
+        let mut parse_payload = gw681_cstr("s681");
+        parse_payload.extend_from_slice(&gw681_cstr("SET application_name = 'p681'"));
+        parse_payload.extend_from_slice(&0i16.to_be_bytes());
+        let parse_only = vec![
+            gw681_msg(b'P', parse_payload.clone()),
+            gw681_msg(b'S', Vec::new()),
+        ];
+        let plan = s.plan_batch(&parse_only);
+        assert!(plan.session_events.is_empty(), "bare Parse: {plan:?}");
+        let mut bind_payload = gw681_cstr("");
+        bind_payload.extend_from_slice(&gw681_cstr("s681"));
+        bind_payload.extend_from_slice(&0i16.to_be_bytes());
+        bind_payload.extend_from_slice(&0i16.to_be_bytes());
+        bind_payload.extend_from_slice(&0i16.to_be_bytes());
+        let mut exec_payload = gw681_cstr("");
+        exec_payload.extend_from_slice(&0i32.to_be_bytes());
+        let exec_batch = vec![
+            gw681_msg(b'B', bind_payload),
+            gw681_msg(b'E', exec_payload),
+            gw681_msg(b'S', Vec::new()),
+        ];
+        let plan = gw681_applied(&mut s, &exec_batch);
+        assert_eq!(
+            plan.session_events,
+            vec![SessionEvent::SessionSet(
+                "SET application_name = 'p681'".to_string()
+            )]
+        );
+        assert_eq!(s.session_sets, ["SET application_name = 'p681'"]);
+    }
+
+    #[test]
+    fn gw681_multi_statement_order_and_savepoints() {
+        let mut s = gw681_session();
+        let plan = s.plan_batch(&[gw681_q(
+            "BEGIN; SET application_name = 'a681'; ROLLBACK; SET application_name = 'b681'",
+        )]);
+        assert_eq!(
+            plan.session_events,
+            vec![
+                SessionEvent::Begin,
+                SessionEvent::TxSet("SET application_name = 'a681'".to_string()),
+                SessionEvent::Rollback,
+                SessionEvent::SessionSet("SET application_name = 'b681'".to_string()),
+            ]
+        );
+        s.apply_session_events(&plan.session_events);
+        assert_eq!(s.session_sets, ["SET application_name = 'b681'"]);
+        assert!(s.pending_tx_sets.is_empty() && !s.tx_open);
+
+        let mut s = gw681_session();
+        gw681_applied(
+            &mut s,
+            &[gw681_q(
+                "BEGIN; SET application_name = 'a681'; SAVEPOINT s681; \
+                 SET application_name = 'b681'; ROLLBACK TO SAVEPOINT s681; COMMIT",
+            )],
+        );
+        assert_eq!(
+            s.session_sets,
+            ["SET application_name = 'a681'"],
+            "SET after the savepoint must be rolled back with it"
+        );
+        assert!(s.pending_tx_sets.is_empty() && s.tx_savepoints.is_empty());
+    }
+
+    #[test]
+    fn gw681_set_config_and_discard_all_effects() {
+        let mut s = gw681_session();
+        let plan = gw681_applied(
+            &mut s,
+            &[gw681_q("SELECT set_config('x681.y', 'v681', false)")],
+        );
+        assert_eq!(
+            plan.session_events,
+            vec![SessionEvent::SessionSet("SET x681.y = 'v681'".to_string())]
+        );
+        let plan = gw681_applied(
+            &mut s,
+            &[gw681_q("SELECT set_config('x681.y', 'v681', true)")],
+        );
+        assert!(
+            plan.session_events.is_empty(),
+            "tx-local set_config: {plan:?}"
+        );
+        // DISCARD ALL clears recorded state only when applied
+        // (i.e. only after a backend accepted it).
+        let plan = s.plan_batch(&[gw681_q("DISCARD ALL")]);
+        assert_eq!(plan.session_events, vec![SessionEvent::DiscardAll]);
+        assert_eq!(s.session_sets.len(), 1, "plan alone must not discard");
+        s.apply_session_events(&plan.session_events);
+        assert!(s.session_sets.is_empty() && s.pending_tx_sets.is_empty());
+    }
+
+    #[test]
+    fn gw681_replay_sql_error_detection() {
+        // An ErrorResponse inside an Ok(..) internal-query result
+        // is a replay refusal (#681), not an applied SET.
+        let mut payload = vec![b'C'];
+        payload.extend_from_slice(&gw681_cstr("22023"));
+        payload.push(b'M');
+        payload.extend_from_slice(&gw681_cstr("bogus value"));
+        payload.push(0);
+        let msgs = vec![(b'E', payload)];
+        assert_eq!(
+            replay_sql_error(&msgs),
+            Some(("22023".to_string(), "bogus value".to_string()))
+        );
+        assert_eq!(replay_sql_error(&[(b'C', Vec::new())]), None);
+        assert_eq!(replay_sql_error(&[]), None);
     }
 
     #[test]

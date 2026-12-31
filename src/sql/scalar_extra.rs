@@ -1830,6 +1830,22 @@ pub(crate) fn apply_extra(
             }
         }
         "mod" | "div" => {
+            // PostgreSQL has no div/mod(float8|real, ...) overloads
+            // (42883); the planned-type check in plan/functions.rs
+            // refuses them first, and this guard covers scalar paths
+            // that reach here without planned argument types.
+            if arg_tys
+                .iter()
+                .any(|t| matches!(t, SqlType::Float | SqlType::Real))
+                || matches!(arg(args, 0), ScalarRef::Float(_))
+                || matches!(arg(args, 1), ScalarRef::Float(_))
+            {
+                return Err(Error::UndefinedFunction(format!(
+                    "function {name}({}, {}) does not exist",
+                    arg_tys.first().copied().unwrap_or(SqlType::Float),
+                    arg_tys.get(1).copied().unwrap_or(SqlType::Float)
+                )));
+            }
             if arg(args, 0).is_null() || arg(args, 1).is_null() {
                 Value::Null
             } else if ty == SqlType::Long {

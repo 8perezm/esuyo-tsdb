@@ -7,9 +7,8 @@
 # is left as-is and only missing assets are uploaded.
 name: Release
 
+# Run by hand only: nothing is tagged or released just by pushing.
 on:
-  push:
-    branches: [main]
   workflow_dispatch:
 
 permissions:

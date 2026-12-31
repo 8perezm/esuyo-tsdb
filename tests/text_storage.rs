@@ -20,21 +20,45 @@ fn one(engine: &Engine, sql: &str) -> Option<String> {
     rows[0][0].clone()
 }
 
-fn find_file(root: &std::path::Path, name: &str) -> Option<std::path::PathBuf> {
-    fn walk(dir: &std::path::Path, name: &str) -> Option<std::path::PathBuf> {
-        for entry in std::fs::read_dir(dir).ok()?.flatten() {
-            let path = entry.path();
-            if path.is_dir() {
-                if let Some(found) = walk(&path, name) {
-                    return Some(found);
-                }
-            } else if path.file_name().is_some_and(|n| n == name) {
-                return Some(path);
-            }
-        }
-        None
+/// Pick one of `matches` deterministically (#679): directory
+/// order is not portable — on a real disk the first entry is
+/// often the empty `1970.01.01` schema-stamp partition, while
+/// in shared memory the data partition happened to come first
+/// and these tests passed. Prefer a real partition over the
+/// schema stamp, a non-empty file over a zero-length one, and
+/// the greatest path (newest partition/generation) among the
+/// rest. When only stamp/empty matches exist they are returned
+/// unchanged, so existence checks behave exactly as before.
+fn pick_file(matches: Vec<std::path::PathBuf>) -> Option<std::path::PathBuf> {
+    if matches.is_empty() {
+        return None;
     }
-    walk(root, name)
+    let mut sorted = matches;
+    sorted.sort();
+    let stamp = std::ffi::OsStr::new("1970.01.01");
+    let non_stamp: Vec<std::path::PathBuf> = sorted
+        .iter()
+        .filter(|p| !p.components().any(|c| c.as_os_str() == stamp))
+        .cloned()
+        .collect();
+    let mut pool = if non_stamp.is_empty() {
+        sorted
+    } else {
+        non_stamp
+    };
+    let non_empty: Vec<std::path::PathBuf> = pool
+        .iter()
+        .filter(|p| std::fs::metadata(p).is_ok_and(|m| m.len() > 0))
+        .cloned()
+        .collect();
+    if !non_empty.is_empty() {
+        pool = non_empty;
+    }
+    pool.into_iter().last()
+}
+
+fn find_file(root: &std::path::Path, name: &str) -> Option<std::path::PathBuf> {
+    pick_file(find_files(root, name))
 }
 
 #[test]
@@ -2047,13 +2071,28 @@ fn escaped_name_too_long_is_a_clear_sql_error() {
         alter_err.contains("too long") && !alter_err.contains("os error"),
         "ALTER ADD with over-limit escaped name must fail clearly, got: {alter_err}"
     );
-    // A 250-char undotted name fits (stem 250 <= 255) and keeps working.
-    let plain = "a".repeat(250);
+    // #581: a 250-char undotted name no longer slips through — the
+    // escaped stem must leave room for derived suffixes
+    // (NAME_MAX 255 - longest derived overhead 47 = 208), so 250 is
+    // rejected up front with the same clear length error.
+    let over = "a".repeat(250);
+    let over_err = engine
+        .execute(&format!(
+            "CREATE TABLE over_t2 (ts TIMESTAMP, \"{over}\" LONG)"
+        ))
+        .unwrap_err()
+        .to_string();
+    assert!(
+        over_err.contains("too long") && !over_err.contains("os error"),
+        "250-byte undotted name must fail with a clear name-length error, got: {over_err}"
+    );
+    // A name exactly at the 208-byte bound fits and keeps working.
+    let plain = "a".repeat(208);
     engine
         .execute(&format!(
             "CREATE TABLE plain_t (ts TIMESTAMP, \"{plain}\" LONG)"
         ))
-        .expect("250-byte undotted name still works");
+        .expect("208-byte undotted name still works");
     assert!(
         find_file(&root, &plain).is_some(),
         "plain column file exists"
@@ -2062,6 +2101,129 @@ fn escaped_name_too_long_is_a_clear_sql_error() {
     assert!(
         reports.iter().all(|(_, r)| r.is_clean()),
         "tree must verify clean after rejected DDL: {reports:?}"
+    );
+}
+
+/// #581: a column whose escaped stem is exactly at the bound
+/// (255 - longest derived overhead = 208 bytes) must survive every
+/// operation that derives file names from it — insert (segment +
+/// `~var` blob files), ALTER ADD/RENAME COLUMN, SEAL (sidecars),
+/// COMPRESS (`.cz` staging) — and an over-bound rename or index
+/// name must be refused atomically with a clear length error, not
+/// an OS error part-way through.
+#[test]
+fn boundary_named_text_column_survives_derived_operations_581() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let root = dir.path().join("db");
+    let engine = Engine::open(&root).expect("open");
+    let col = "a".repeat(208);
+    engine
+        .execute(&format!(
+            "CREATE TABLE bound_t (ts TIMESTAMP, sym SYMBOL, \"{col}\" TEXT, v LONG) \
+             CLUSTER BY (sym)"
+        ))
+        .expect("create at-bound text column");
+    engine
+        .execute(
+            "INSERT INTO bound_t VALUES ('2026-12-10 10:00:00', 'S0', 'hello', 7), \
+             ('2026-12-10 10:00:01', 'S1', 'world', 8), \
+             ('2026-12-11 10:00:00', 'S0', 'again', 9)",
+        )
+        .expect("insert exercises segment + blob naming");
+    assert_eq!(
+        text_rows(
+            &engine,
+            &format!("SELECT \"{col}\", v FROM bound_t ORDER BY ts")
+        ),
+        vec![
+            vec![Some("hello".to_string()), Some("7".to_string())],
+            vec![Some("world".to_string()), Some("8".to_string())],
+            vec![Some("again".to_string()), Some("9".to_string())],
+        ]
+    );
+    engine
+        .execute("ALTER TABLE bound_t ADD COLUMN extra LONG DEFAULT 5")
+        .expect("alter add");
+    engine
+        .execute("CREATE INDEX ix_bound ON bound_t (v)")
+        .expect("create index");
+    engine
+        .execute("SEAL TABLE bound_t FOR DATE '2026-12-10'")
+        .expect("seal exercises sidecar naming");
+    // COMPRESS refuses the newest still-open partition by design;
+    // compress the sealed older date instead.
+    engine
+        .execute("COMPRESS TABLE bound_t FOR DATE '2026-12-10'")
+        .expect("compress exercises .cz staging naming");
+    let renamed = "b".repeat(208);
+    engine
+        .execute(&format!(
+            "ALTER TABLE bound_t RENAME COLUMN extra TO \"{renamed}\""
+        ))
+        .expect("rename column to at-bound name");
+    assert_eq!(
+        text_rows(
+            &engine,
+            &format!("SELECT \"{col}\", \"{renamed}\" FROM bound_t ORDER BY ts")
+        ),
+        vec![
+            vec![Some("hello".to_string()), Some("5".to_string())],
+            vec![Some("world".to_string()), Some("5".to_string())],
+            vec![Some("again".to_string()), Some("5".to_string())],
+        ],
+        "values survive seal + compress + rename"
+    );
+    // Over-bound rename: refused atomically, old name still works.
+    let over = "c".repeat(209);
+    let rename_err = engine
+        .execute(&format!(
+            "ALTER TABLE bound_t RENAME COLUMN \"{col}\" TO \"{over}\""
+        ))
+        .unwrap_err()
+        .to_string();
+    assert!(
+        rename_err.contains("too long") && !rename_err.contains("os error"),
+        "over-bound rename must fail with a clear name-length error, got: {rename_err}"
+    );
+    assert_eq!(
+        text_rows(
+            &engine,
+            &format!("SELECT \"{col}\" FROM bound_t ORDER BY ts")
+        ),
+        vec![
+            vec![Some("hello".to_string())],
+            vec![Some("world".to_string())],
+            vec![Some("again".to_string())]
+        ],
+        "refused rename left the column untouched"
+    );
+    // Over-bound index name: refused at CREATE INDEX.
+    let index_err = engine
+        .execute(&format!("CREATE INDEX \"{over}\" ON bound_t (v)"))
+        .unwrap_err()
+        .to_string();
+    assert!(
+        index_err.contains("too long") && !index_err.contains("os error"),
+        "over-bound index name must fail clearly, got: {index_err}"
+    );
+    let reports = esuyo_tsdb::verify_data_dir(&root).expect("verify-data");
+    assert!(
+        reports.iter().all(|(_, r)| r.is_clean()),
+        "tree must verify clean after seal/compress/rename: {reports:?}"
+    );
+    drop(engine);
+    let engine = Engine::open(&root).expect("reopen");
+    assert_eq!(
+        text_rows(
+            &engine,
+            &format!("SELECT \"{col}\" FROM bound_t ORDER BY ts")
+        ),
+        vec![
+            vec![Some("hello".to_string())],
+            vec![Some("world".to_string())],
+            vec![Some("again".to_string())]
+        ],
+        "at-bound column survives reopen"
     );
 }
 
@@ -2169,6 +2331,7 @@ fn find_all_files(root: &std::path::Path, name: &str) -> Vec<std::path::PathBuf>
     }
     let mut out = Vec::new();
     walk(root, name, &mut out);
+    out.sort();
     out
 }
 
@@ -2641,14 +2804,9 @@ fn repair_crash_states_recover_583() {
         std::fs::write(find_file(&root, ".checksums").expect("checksums"), &spliced)
             .expect("restore spliced checksums");
         std::fs::write(&manifest, &old_manifest).expect("restore stale manifest");
-        // The durable intent marker a real crash in this window
-        // leaves behind (written before the splice, removed last).
-        let gen_dir = v_path.parent().expect("gen dir").to_path_buf();
-        std::fs::write(
-            gen_dir.join(".repair-intent"),
-            b"repair-intent v1 fills=1\n",
-        )
-        .expect("restore intent marker");
+        // #586: no intent marker is written any more — the retry
+        // heal is licensed by the filled file's exact expected
+        // fill content, not by a marker file.
         let (engine, state) = repl_engine_r6(&root, Role::Leader, node);
         let mid = esuyo_tsdb::verify_data_dir(&root).expect("verify wedged");
         assert!(
@@ -2744,11 +2902,6 @@ fn repair_crash_states_recover_583() {
         drop(engine);
         drop(state);
         std::fs::write(&gidx_path, &filled_gidx).expect("restore first fill only");
-        std::fs::write(
-            gen_dir.join(".repair-intent"),
-            b"repair-intent v1 fills=2\n",
-        )
-        .expect("restore intent marker");
         std::fs::remove_file(&v_path).expect("second fill still missing");
         std::fs::write(find_file(&root, ".checksums").expect("checksums"), &spliced)
             .expect("restore spliced checksums");
@@ -2810,12 +2963,6 @@ fn repair_crash_states_recover_583() {
         std::fs::write(find_file(&root, ".checksums").expect("checksums"), &spliced)
             .expect("restore spliced checksums");
         std::fs::write(&manifest, &old_manifest).expect("restore stale manifest");
-        let gen_dir = v_path.parent().expect("gen dir").to_path_buf();
-        std::fs::write(
-            gen_dir.join(".repair-intent"),
-            b"repair-intent v1 fills=1\n",
-        )
-        .expect("restore intent marker");
         let mut bad = gidx_orig.clone();
         bad[0] ^= 0x5A;
         std::fs::write(&gidx_path, &bad).expect("flip sealed byte");
@@ -2908,12 +3055,14 @@ fn repair_crash_states_recover_583() {
     }
 }
 
-/// #583 (advisor item 7): a diverged strict manifest WITHOUT the
-/// durable intent marker must NOT be retired on retry — divergence
-/// alone is not evidence of an interrupted REPAIR. Writing the
-/// marker (as a crashed REPAIR would have) licenses the heal.
+/// #583/#586: a crashed REPAIR's crash-B state (fills + spliced
+/// sidecar in place, stale strict manifest restored) heals on
+/// retry with NO intent marker at all — the licence is the filled
+/// file's content being exactly the default fill the interrupted
+/// REPAIR wrote. (Divergence that is not an exact expected fill
+/// still refuses: see `repair_intent_marker_586`.)
 #[test]
-fn repair_crash_b_without_intent_marker_583() {
+fn repair_crash_b_heals_without_intent_marker_586() {
     use esuyo_tsdb::repl::state::Role;
     let dir = tempfile::tempdir().expect("tempdir");
     let root = dir.path().join("db");
@@ -2939,36 +3088,24 @@ fn repair_crash_b_without_intent_marker_583() {
     let (engine, state) = repl_engine_r6(&root, Role::Leader, "r7m");
     drop(engine);
     drop(state);
-    // Crash-B state WITHOUT the marker.
+    // Crash-B state with NO marker anywhere: the first retry heals
+    // on content alone (the filled v is exactly the default fill).
+    // Heal on the SAME engine — reopening would replay the repair
+    // record and checkpoint-certify a fresh agreeing manifest over
+    // the stale one, masking the heal this case isolates.
     std::fs::write(&v_path, &repaired_v).expect("restore filled v");
     std::fs::write(find_file(&root, ".checksums").expect("checksums"), &spliced)
         .expect("restore spliced checksums");
     std::fs::write(&manifest, &old_manifest).expect("restore stale manifest");
+    assert!(
+        find_file(&root, ".repair-intent").is_none(),
+        "precondition: no intent marker in the reconstructed state"
+    );
     let (engine, state) = repl_engine_r6(&root, Role::Leader, "r7m");
     exec_ok_r6(&engine, "ALTER TABLE t REPAIR PARTITIONS");
     assert!(
-        manifest.exists(),
-        "without the intent marker the diverged manifest must stay"
-    );
-    let mid = esuyo_tsdb::verify_data_dir(&root).expect("verify still wedged");
-    assert!(
-        mid.iter().any(|(_, r)| !r.is_clean()),
-        "tree must still flag the stale manifest: {mid:?}"
-    );
-    // Marker present (the crashed REPAIR's durable intent): heal on
-    // the SAME engine — reopening would replay the repair record
-    // and checkpoint-certify a fresh agreeing manifest over the
-    // stale one, masking the heal this case isolates.
-    let gen_dir = v_path.parent().expect("gen dir").to_path_buf();
-    std::fs::write(
-        gen_dir.join(".repair-intent"),
-        b"repair-intent v1 fills=1\n",
-    )
-    .expect("write intent marker");
-    exec_ok_r6(&engine, "ALTER TABLE t REPAIR PARTITIONS");
-    assert!(
         !manifest.exists(),
-        "marker-licensed heal must retire manifest"
+        "content-licensed heal must retire the stale manifest without any marker"
     );
     let after = esuyo_tsdb::verify_data_dir(&root).expect("verify marker heal");
     assert!(
@@ -2983,6 +3120,184 @@ fn repair_crash_b_without_intent_marker_583() {
     assert_eq!(rows_583(&engine, "sym.gidx"), expected_rows_583());
     drop(engine);
     drop(state);
+}
+
+/// #586: an unscoped `.repair-intent` marker (planted, or carried
+/// by a backup/snapshot from elsewhere) must NOT license retiring a
+/// strict manifest over tampered bytes whose `.checksums` entry was
+/// recomputed to agree. N = 3 cases: tamper+marker (must refuse),
+/// tamper without marker (control, must refuse the same way), and
+/// carriage (backup, restore and snapshot install must not carry
+/// the marker).
+#[test]
+fn repair_intent_marker_586() {
+    use esuyo_tsdb::repl::state::Role;
+
+    fn tamper_586(root: &std::path::Path) -> std::path::PathBuf {
+        let checksums = find_file(root, ".checksums").expect("checksums sidecar");
+        let gen_dir = checksums.parent().expect("gen dir").to_path_buf();
+        let gidx_path = gen_dir.join("sym%2Egidx");
+        let mut bytes = std::fs::read(&gidx_path).expect("read gidx");
+        assert_eq!(
+            i64::from_le_bytes(bytes[..8].try_into().expect("8 bytes")),
+            42,
+            "precondition: first gidx value is 42"
+        );
+        bytes[..8].copy_from_slice(&112i64.to_le_bytes());
+        std::fs::write(&gidx_path, &bytes).expect("write tampered gidx");
+        let crc = esuyo_tsdb::ops::crc32c(&bytes);
+        let text = std::fs::read_to_string(&checksums).expect("read sidecar");
+        let mut body_lines: Vec<String> = Vec::new();
+        let mut replaced = false;
+        for line in text.lines() {
+            if line.starts_with("#end ") {
+                continue;
+            }
+            if line.split_whitespace().next() == Some("sym%2Egidx") {
+                body_lines.push(format!("sym%2Egidx {} {crc:08x}", bytes.len()));
+                replaced = true;
+            } else {
+                body_lines.push(line.to_string());
+            }
+        }
+        assert!(replaced, "sidecar must carry a sym%2Egidx entry: {text:?}");
+        let mut body = body_lines.join("\n");
+        body.push('\n');
+        let trailer = esuyo_tsdb::ops::crc32c(body.as_bytes());
+        body.push_str(&format!("#end {trailer:08x}\n"));
+        std::fs::write(&checksums, body).expect("rewrite sidecar over tampered bytes");
+        gen_dir
+    }
+
+    let mut cases = 0usize;
+
+    // Tamper + planted marker: REPAIR must refuse naming the file
+    // and keep the strict manifest (the #586 bug retired it and
+    // served the tampered 112 as clean).
+    cases += 1;
+    {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let root = dir.path().join("db");
+        let (engine, state, manifest, _old) = sealed_setup_583(&root, "sym.gidx", "r586m");
+        drop(engine);
+        drop(state);
+        let gen_dir = tamper_586(&root);
+        std::fs::write(
+            gen_dir.join(".repair-intent"),
+            b"repair-intent v1 fills=1\n",
+        )
+        .expect("plant marker");
+        let (engine, state) = repl_engine_r6(&root, Role::Leader, "r586m");
+        let err = engine
+            .execute("ALTER TABLE t REPAIR PARTITIONS")
+            .unwrap_err()
+            .to_string();
+        assert!(
+            err.contains("sym%2Egidx"),
+            "REPAIR over tampered bytes must refuse naming the file: {err}"
+        );
+        assert!(
+            manifest.exists(),
+            "planted marker must not retire the strict manifest over tampered bytes"
+        );
+        let reports = esuyo_tsdb::verify_data_dir(&root).expect("verify tampered");
+        assert!(
+            reports.iter().any(|(_, r)| !r.is_clean()),
+            "tampered tree must not verify clean: {reports:?}"
+        );
+        drop(engine);
+        drop(state);
+    }
+
+    // Control: the same tamper without any marker refuses the same
+    // way (parity the marker case must reach).
+    cases += 1;
+    {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let root = dir.path().join("db");
+        let (engine, state, manifest, _old) = sealed_setup_583(&root, "sym.gidx", "r586c");
+        drop(engine);
+        drop(state);
+        let _gen_dir = tamper_586(&root);
+        let (engine, state) = repl_engine_r6(&root, Role::Leader, "r586c");
+        let err = engine
+            .execute("ALTER TABLE t REPAIR PARTITIONS")
+            .unwrap_err()
+            .to_string();
+        assert!(
+            err.contains("sym%2Egidx"),
+            "control: REPAIR must refuse naming the file: {err}"
+        );
+        assert!(manifest.exists(), "control: manifest must stay");
+        drop(engine);
+        drop(state);
+    }
+
+    // Carriage: a marker on a healthy tree is carried by neither a
+    // backup (nor its restore) nor a snapshot (nor its install).
+    cases += 1;
+    {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let root = dir.path().join("db");
+        let (engine, state, _manifest, _old) = sealed_setup_583(&root, "sym.gidx", "r586b");
+        drop(engine);
+        drop(state);
+        let gen_dir = find_file(&root, ".checksums")
+            .expect("checksums")
+            .parent()
+            .expect("gen dir")
+            .to_path_buf();
+        std::fs::write(
+            gen_dir.join(".repair-intent"),
+            b"repair-intent v1 fills=1\n",
+        )
+        .expect("plant marker on healthy tree");
+        let backup_dir = dir.path().join("backup");
+        esuyo_tsdb::ops::backup_data_dir(&root, &backup_dir).expect("backup healthy tree");
+        assert!(
+            find_file(&backup_dir, ".repair-intent").is_none(),
+            "backup must not carry .repair-intent"
+        );
+        let restored = dir.path().join("restored");
+        esuyo_tsdb::ops::restore_backup(&backup_dir, &restored).expect("restore backup");
+        assert!(
+            find_file(&restored, ".repair-intent").is_none(),
+            "restore must not carry .repair-intent"
+        );
+        let (engine, state) = repl_engine_r6(&root, Role::Leader, "r586b");
+        let snap_dir = dir.path().join("snap");
+        let smanifest = esuyo_tsdb::repl::snapshot::create_snapshot(&engine, &state, &snap_dir)
+            .expect("create snapshot");
+        assert!(
+            find_file(&snap_dir, ".repair-intent").is_none(),
+            "snapshot must not carry .repair-intent"
+        );
+        let follower_root = dir.path().join("follower");
+        let (follower, fstate) = repl_engine_r6(&follower_root, Role::Replica, "r586bf");
+        esuyo_tsdb::repl::snapshot::install_snapshot(
+            &follower, &fstate, &snap_dir, &smanifest, false,
+        )
+        .expect("install snapshot");
+        assert!(
+            find_file(&follower_root, ".repair-intent").is_none(),
+            "snapshot install must not carry .repair-intent"
+        );
+        assert_eq!(
+            rows_583(&follower, "sym.gidx"),
+            vec![
+                vec![Some("42".to_string()), Some("100".to_string())],
+                vec![Some("43".to_string()), Some("200".to_string())],
+            ],
+            "installed snapshot must serve the healthy rows"
+        );
+        drop(follower);
+        drop(fstate);
+        drop(engine);
+        drop(state);
+    }
+
+    eprintln!("repair-intent #586 cases examined: N={cases}");
+    assert_eq!(cases, 3);
 }
 
 /// #583 (advisor SUSPECTED, confirmed): filling a lost variable

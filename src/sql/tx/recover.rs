@@ -30,6 +30,90 @@ impl crate::Engine {
         self.tx_registry_lock().txs.keys().copied().collect()
     }
 
+    /// Resolve the base-record CRC to restore for a snapshot-base
+    /// adoption at `(base_seq, base_term)` (#669), cross-checking
+    /// the installed `snapshot.manifest` against the `wal/BASE`
+    /// header the adoption trusts:
+    ///
+    /// - Manifest agrees on `(seq, term)`: its `base_record_crc`
+    ///   (maybe `None` when the snapshot creator no longer held
+    ///   the base record) is the identity to restore — the exact
+    ///   shape an interrupted install leaves, since the install
+    ///   resets the WAL from the manifest itself.
+    /// - Manifest disagrees, but the persisted snapshot-base
+    ///   identity is exactly that manifest's `(seq, term)`: the
+    ///   manifest is the stale record of an earlier completed
+    ///   install and the base has legitimately advanced past it
+    ///   since (compaction). Adoption proceeds with no CRC from
+    ///   the manifest — refusing here would brick a healthy node.
+    /// - Manifest disagrees and no persisted identity explains
+    ///   it: refuse loudly instead of adopting an uncertified
+    ///   base and skipping the records between the manifest seq
+    ///   and the claimed base.
+    /// - No manifest at all (backup-restored trees carry their
+    ///   base identity only in `.repl_state`/BASE): no CRC
+    ///   source, adoption proceeds exactly as before. The
+    ///   pre-reset window (manifest present, BASE still genesis)
+    ///   never reaches this helper — it adopts nothing and the
+    ///   node simply asks the leader for the snapshot again.
+    fn adopted_snapshot_base_crc(
+        &self,
+        state: &crate::repl::state::ReplState,
+        base_seq: u64,
+        base_term: u64,
+    ) -> Result<Option<u32>> {
+        let Some(root) = self.root() else {
+            return Ok(None);
+        };
+        let root = root.to_path_buf();
+        match crate::repl::snapshot::read_manifest_file(&root) {
+            Ok(manifest) => {
+                if manifest.seq == base_seq && manifest.term == base_term {
+                    Ok(manifest.base_record_crc)
+                } else if matches!(
+                    state.snapshot_base(),
+                    Some((seq, term, _)) if seq == manifest.seq && term == manifest.term
+                ) {
+                    Ok(None)
+                } else {
+                    Err(Error::CorruptLog(format!(
+                        "snapshot base adoption refused: snapshot.manifest \
+                         (seq={}, term={}) disagrees with the wal/BASE header \
+                         (base_seq={base_seq}, base_term={base_term}); the \
+                         persisted snapshot-base identity does not explain \
+                         the difference",
+                        manifest.seq, manifest.term
+                    )))
+                }
+            }
+            Err(Error::Io(e)) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+            Err(e) => Err(e),
+        }
+    }
+
+    /// Persist the adopted snapshot-base identity (#669): set it
+    /// unless this exact base is already identified — an existing
+    /// CRC for the base is never overwritten, and a missing CRC
+    /// is only filled in when the manifest supplied one.
+    fn restore_snapshot_base_identity(
+        &self,
+        state: &crate::repl::state::ReplState,
+        base_seq: u64,
+        base_term: u64,
+        crc: Option<u32>,
+    ) -> Result<()> {
+        let needs = match state.snapshot_base() {
+            Some((seq, _, current_crc)) if seq == base_seq => {
+                current_crc.is_none() && crc.is_some()
+            }
+            _ => true,
+        };
+        if needs {
+            state.set_snapshot_base(base_seq, base_term, crc)?;
+        }
+        Ok(())
+    }
+
     /// Startup scan, before replay (design §2.4 step 4): decode
     /// (but do not apply) TX records above the persisted blocked
     /// `applied_seq`, truncate still-open txs' in-place tails and
@@ -64,14 +148,30 @@ impl crate::Engine {
         // before `reset_to`): adopt it in memory AND on disk so
         // `.repl_state` and `wal/BASE` agree again, and restore
         // the snapshot-base identity the manual overlap probe
-        // verifies against (exact `(seq, term)` from the BASE
-        // header; the record CRC only ever arrives with a
-        // completed install). A WAL that is NOT empty at its base
-        // keeps the scan — and its visited-count gap check —
-        // untouched below, so real holes still fail loudly.
+        // verifies against. #669: the record CRC is restored
+        // from `snapshot.manifest` (cross-checked against the
+        // BASE header) instead of being dropped to `None`, and a
+        // manifest/BASE disagreement the persisted identity
+        // cannot explain refuses the adoption before anything is
+        // persisted. A WAL that is NOT empty at its base keeps
+        // the scan — and its visited-count gap check — untouched
+        // below, so real holes still fail loudly.
         let (base_seq, base_term, _base_leader) = wal.wal_base();
         let empty_at_base = wal.first_seq() == base_seq.saturating_add(1) && last == base_seq;
         if empty_at_base && state.applied_seq() < base_seq {
+            // Resolve (and cross-check) the manifest identity
+            // BEFORE persisting the adoption, so a refusal leaves
+            // `.repl_state` untouched. An already fully identified
+            // base (exact seq/term plus CRC) needs no manifest.
+            let already_identified = matches!(
+                state.snapshot_base(),
+                Some((seq, term, Some(_))) if seq == base_seq && term == base_term
+            );
+            let base_crc = if already_identified {
+                None
+            } else {
+                Some(self.adopted_snapshot_base_crc(&state, base_seq, base_term)?)
+            };
             crate::log_line!(
                 "[repl] startup tx scan: WAL empty at base seq {base_seq} above persisted \
                  applied_seq {}; adopting the WAL base \
@@ -80,8 +180,8 @@ impl crate::Engine {
             );
             state.set_applied(base_seq)?;
             state.persist_state()?;
-            if !matches!(state.snapshot_base(), Some((seq, _, _)) if seq == base_seq) {
-                state.set_snapshot_base(base_seq, base_term, None)?;
+            if let Some(crc) = base_crc {
+                self.restore_snapshot_base_identity(&state, base_seq, base_term, crc)?;
             }
             return Ok(());
         }
@@ -89,13 +189,17 @@ impl crate::Engine {
             // Already at the base (the completed-install half of
             // the same window: `applied_seq` persisted, the
             // snapshot-base identity persist did not land): restore
-            // the probe identity from the header; nothing to scan.
-            if empty_at_base
-                && base_seq > 0
-                && state.applied_seq() == base_seq
-                && !matches!(state.snapshot_base(), Some((seq, _, _)) if seq == base_seq)
-            {
-                state.set_snapshot_base(base_seq, base_term, None)?;
+            // the probe identity (BASE header `(seq, term)` plus
+            // the manifest CRC, #669); nothing to scan.
+            if empty_at_base && base_seq > 0 && state.applied_seq() == base_seq {
+                let already_identified = matches!(
+                    state.snapshot_base(),
+                    Some((seq, term, Some(_))) if seq == base_seq && term == base_term
+                );
+                if !already_identified {
+                    let crc = self.adopted_snapshot_base_crc(&state, base_seq, base_term)?;
+                    self.restore_snapshot_base_identity(&state, base_seq, base_term, crc)?;
+                }
             }
             return Ok(());
         }

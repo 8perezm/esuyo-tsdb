@@ -4,7 +4,8 @@ import fs from 'node:fs';
 import path from 'node:path';
 
 const root = path.resolve(import.meta.dirname, '../dist');
-const origin = 'https://tsdb.esuyo.com';
+const origin = 'https://esuyo.com';
+const base = '/tsdb';
 const files = fs.readdirSync(root, { recursive: true }).map(String).filter((f) => f.endsWith('.html'));
 const problems = [];
 const text = (s) => s.replace(/&#(\d+);/g, (_, n) => String.fromCodePoint(n)).replace(/&quot;/g, '"').replace(/&#39;/g, "'").replace(/&lt;/g, '<').replace(/&gt;/g, '>').replace(/&amp;/g, '&');
@@ -13,15 +14,32 @@ const sitemap = new Set([...fs.readFileSync(path.join(root, 'sitemap-0.xml'), 'u
 const pages = new Map();
 for (const file of files) {
   const html = fs.readFileSync(path.join(root, file), 'utf8');
-  const address = `/${file.split(path.sep).join('/').replace(/index\.html$/, '')}`;
+  const address = `${base}/${file.split(path.sep).join('/').replace(/index\.html$/, '')}`;
   pages.set(address, { html, ids: new Set([...html.matchAll(/\sid="([^"]+)"/g)].map((m) => text(m[1]))) });
 }
 
 const titles = new Map(), descriptions = new Map();
+let trackerPages = 0;
+const umamiSrc = 'https://analytics.esuyo.com/script.js';
+const umamiId = '7bac1249-763d-4d77-9e40-c4216c8fae6c';
+const umamiTags = (head) => [...head.matchAll(/<script\b[^>]*\bsrc="https:\/\/analytics\.esuyo\.com\/script\.js"[^>]*>/g)].map((m) => m[0]);
 for (const [address, { html }] of pages) {
   const bad = (message) => problems.push(`${address}: ${message}`);
   const head = html.slice(0, html.indexOf('</head>'));
   const all = (re) => [...head.matchAll(re)].map((m) => text(m[1]));
+
+  // Umami tracker: exactly one script per page, limited to the production
+  // domain so local builds are not counted.
+  const tags = umamiTags(head);
+  if (tags.length !== 1) bad(`needs exactly one Umami tracker script, has ${tags.length}`);
+  else {
+    trackerPages++;
+    const tag = tags[0];
+    if (!tag.includes(`src="${umamiSrc}"`)) bad(`Umami tracker has the wrong src: ${tag.slice(0, 120)}`);
+    if (!tag.includes(`data-website-id="${umamiId}"`)) bad(`Umami tracker has the wrong data-website-id: ${tag.slice(0, 120)}`);
+    if (!tag.includes('data-domains="esuyo.com"')) bad(`Umami tracker must carry data-domains="esuyo.com": ${tag.slice(0, 120)}`);
+    if (!/\bdefer\b/.test(tag)) bad(`Umami tracker must be deferred: ${tag.slice(0, 120)}`);
+  }
 
   if (address.endsWith('/404.html')) {
     if (!/name="robots" content="noindex"/.test(head)) bad('must not be indexed');
@@ -64,6 +82,7 @@ for (const [address, { html }] of pages) {
   }
 }
 if (pages.size < 2 || !links) problems.push('found almost nothing to check: was the site built?');
+if (!trackerPages) problems.push(`found no Umami tracker on any of the ${pages.size} pages`);
 console.log(problems.join('\n'));
-console.log(`${pages.size} pages, ${links} internal links, ${problems.length} problems`);
+console.log(`${pages.size} pages, ${links} internal links, ${trackerPages} pages with the Umami tracker, ${problems.length} problems`);
 process.exit(problems.length ? 1 : 0);

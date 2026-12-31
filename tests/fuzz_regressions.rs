@@ -979,6 +979,80 @@ fn m4_m5_window_groups_exclude() {
     }
 }
 
+/// #21: RANGE frame offset bounds over a computed NaN ORDER BY key
+/// (NaN produced by an expression, never stored). PostgreSQL sorts
+/// NaN as the greatest value (NaN peers are frames of their own);
+/// the frame-key sentinel must not place NaN at the NULL end.
+/// Expected values are PostgreSQL 18.7 (verified with the oracle).
+#[test]
+fn range_offset_frame_computed_nan_key() {
+    let engine = Engine::in_memory();
+    ok(
+        &engine,
+        "CREATE TABLE tf (id INT, o DOUBLE PRECISION, v DOUBLE PRECISION)",
+    );
+    ok(
+        &engine,
+        "INSERT INTO tf VALUES (1,10.0,5.0),(2,20.0,-7.0),(3,20.0,11.0),(4,NULL,NULL),(5,30.0,4.0),(6,20.0,4.0)",
+    );
+    let nan_key = "CASE WHEN id IN (2,5) THEN 'Infinity'::float8 - 'Infinity'::float8 ELSE o END";
+    let second = |sql: &str| -> Vec<Value> {
+        value_rows(&engine, sql)
+            .iter()
+            .map(|r| r[1].clone())
+            .collect()
+    };
+    // DESC NULLS LAST: NaN rows sort first (greatest value), and a
+    // NaN current row's offset frame is its NaN peer group (-7+4).
+    assert_eq!(
+        second(&format!("SELECT id, sum(v) OVER (ORDER BY {nan_key} DESC NULLS LAST RANGE BETWEEN CURRENT ROW AND 2 FOLLOWING) FROM tf ORDER BY id")),
+        vec![
+            Value::Float(5.0),
+            Value::Float(-3.0),
+            Value::Float(15.0),
+            Value::Null,
+            Value::Float(-3.0),
+            Value::Float(15.0)
+        ]
+    );
+    // ASC NULLS LAST EXCLUDE CURRENT ROW: NaN frame minus current.
+    assert_eq!(
+        second(&format!("SELECT id, sum(v) OVER (ORDER BY {nan_key} ASC NULLS LAST RANGE BETWEEN CURRENT ROW AND 2 FOLLOWING EXCLUDE CURRENT ROW) FROM tf ORDER BY id")),
+        vec![
+            Value::Null,
+            Value::Float(4.0),
+            Value::Float(4.0),
+            Value::Null,
+            Value::Float(-7.0),
+            Value::Float(11.0)
+        ]
+    );
+    // ASC NULLS FIRST EXCLUDE GROUP: every frame is only its own
+    // peer group (NULL, value-20, NaN included), so all sums empty.
+    assert_eq!(
+        second(&format!("SELECT id, sum(v) OVER (ORDER BY {nan_key} ASC NULLS FIRST RANGE BETWEEN CURRENT ROW AND 2 FOLLOWING EXCLUDE GROUP) FROM tf ORDER BY id")),
+        vec![Value::Null; 6]
+    );
+    // NULL keys keep peer-group RANGE offset frames (unchanged).
+    ok(
+        &engine,
+        "CREATE TABLE tn (id INT, o DOUBLE PRECISION, v DOUBLE PRECISION)",
+    );
+    ok(
+        &engine,
+        "INSERT INTO tn VALUES (1,10.0,1.0),(2,NULL,2.0),(3,NULL,4.0),(4,30.0,8.0)",
+    );
+    assert_eq!(
+        second("SELECT id, sum(v) OVER (ORDER BY o ASC NULLS LAST RANGE BETWEEN 1 PRECEDING AND 1 FOLLOWING) FROM tn ORDER BY id"),
+        vec![
+            Value::Float(1.0),
+            Value::Float(6.0),
+            Value::Float(6.0),
+            Value::Float(8.0)
+        ]
+    );
+}
+
 /// L3: `least`/`greatest` return the winning argument converted to
 /// the common type but without applying a numeric typmod — the
 /// winner keeps its own scale (PostgreSQL 18.7).
@@ -2236,4 +2310,212 @@ fn signed_zero_literal_and_grouping() {
         one_text(&engine, "SELECT count(*) FROM z a JOIN z2 b ON a.x = b.x"),
         some("5")
     );
+}
+
+/// fuzzres-35 round 3: sin/cos/tan of ±Inf keep main's behaviour
+/// (NaN, no error). PostgreSQL 18.7 raises 22003 there, but making
+/// that exact for rows excluded by WHERE, correlated EXISTS and
+/// LIMIT needs executed-rows evaluation on every path plus a
+/// vectorised (not per-row) fallback; the per-row deferral measured
+/// +72% on the fallback path and still missed three paths (review2,
+/// `jobs/sql/review2-fuzzres-35.md`). Per the leader's round-3
+/// decision the trig change is removed and this remaining
+/// difference is documented here instead. asin/acos outside
+/// [-1, 1] keep main's type error.
+#[test]
+fn r35_trig_infinity_keeps_main_behaviour() {
+    let engine = Engine::in_memory();
+    for sql in [
+        "SELECT sin('Infinity'::float8)",
+        "SELECT sin('-Infinity'::float8)",
+        "SELECT cos('Infinity'::float8)",
+        "SELECT cos('-Infinity'::float8)",
+        "SELECT tan('Infinity'::float8)",
+        "SELECT tan(-'Infinity'::float8)",
+        "SELECT sin('NaN'::float8)",
+        "SELECT cos('NaN'::float8)",
+        "SELECT tan('NaN'::float8)",
+    ] {
+        assert!(
+            matches!(one_value(&engine, sql), Value::Float(x) if x.is_nan()),
+            "{sql} must be NaN (main behaviour)"
+        );
+    }
+    for sql in [
+        "SELECT asin(2.0::float8)",
+        "SELECT asin('Infinity'::float8)",
+        "SELECT acos(2.0::float8)",
+        "SELECT acos('-Infinity'::float8)",
+        "SELECT asin('NaN'::float8)",
+        "SELECT acos('NaN'::float8)",
+    ] {
+        assert!(
+            matches!(
+                engine.execute(sql),
+                Err(Error::TypeError(ref m)) if m.contains("input is out of range")
+            ),
+            "{sql} must keep main's TypeError, got {:?}",
+            engine.execute(sql)
+        );
+    }
+    assert_eq!(
+        one_value(&engine, "SELECT sin(0.0::float8)"),
+        Value::Float(0.0)
+    );
+    assert!(matches!(
+        one_value(&engine, "SELECT atan('Infinity'::float8)"),
+        Value::Float(x) if (x - std::f64::consts::FRAC_PI_2).abs() < 1e-15
+    ));
+    assert!(matches!(
+        one_value(&engine, "SELECT asin(0.5::float8)"),
+        Value::Float(x) if (x - 0.5f64.asin()).abs() < 1e-15
+    ));
+    // The reviewer's excluded-row shapes return rows on main and
+    // must keep doing so (no error can fire for excluded rows when
+    // the functions do not error at all).
+    ok(&engine, "CREATE TABLE t_trig (id INT, f DOUBLE PRECISION)");
+    ok(
+        &engine,
+        "INSERT INTO t_trig VALUES (1, 0.0), (2, 1.0), \
+         (3, 'Infinity'::double precision), (4, '-Infinity'::double precision)",
+    );
+    assert_eq!(
+        one_value(&engine, "SELECT sin(f) FROM t_trig WHERE id = 1"),
+        Value::Float(0.0)
+    );
+    assert_eq!(
+        text_rows(
+            &engine,
+            "SELECT id FROM t_trig WHERE sin(f) > -1 AND id = 1"
+        ),
+        vec![vec![some("1")]]
+    );
+    assert_eq!(
+        text_rows(&engine, "SELECT sin(f) FROM t_trig WHERE false"),
+        Vec::<Vec<Option<String>>>::new()
+    );
+    assert_eq!(
+        one_value(&engine, "SELECT sin(f) FROM t_trig LIMIT 1"),
+        Value::Float(0.0)
+    );
+    assert_eq!(
+        text_rows(&engine, "SELECT sin(f) FROM t_trig LIMIT 2"),
+        vec![vec![some("0")], vec![some("0.8414709848078965")]]
+    );
+    // An infinite row that does execute yields NaN, as on main.
+    assert!(matches!(
+        one_value(&engine, "SELECT sin(f) FROM t_trig WHERE id = 3"),
+        Value::Float(x) if x.is_nan()
+    ));
+}
+
+/// fuzzres-35 residuals (PostgreSQL 18.7): jsonb `?` on a scalar
+/// string document tests equality with the string; a non-text right
+/// operand is 42883, not a coercion to text.
+#[test]
+fn r35_jsonb_exists_scalar_and_rhs_type() {
+    let engine = Engine::in_memory();
+    for (sql, expected) in [
+        ("SELECT '\"a\"'::jsonb ? 'a'", "t"),
+        ("SELECT '\"a\"'::jsonb ? 'b'", "f"),
+        ("SELECT '1'::jsonb ? '1'", "f"),
+        ("SELECT 'true'::jsonb ? 'true'", "f"),
+        ("SELECT 'null'::jsonb ? 'null'", "f"),
+        ("SELECT '{\"a\":1}'::jsonb ? 'a'", "t"),
+        ("SELECT '[\"x\"]'::jsonb ? 'x'", "t"),
+    ] {
+        assert_eq!(one_text(&engine, sql), some(expected), "SQL: {sql}");
+    }
+    for sql in [
+        "SELECT '{\"a\":1}'::jsonb ? 1",
+        "SELECT '{\"a\":1}'::jsonb ? 1::bigint",
+        "SELECT '{\"a\":1}'::jsonb ? true",
+        "SELECT '{\"a\":1}'::jsonb ?| 1",
+    ] {
+        assert!(
+            matches!(engine.execute(sql), Err(Error::UndefinedFunction(_))),
+            "{sql} must error UndefinedFunction(42883), got {:?}",
+            engine.execute(sql)
+        );
+    }
+    // Column path: scalar-string jsonb column, and an integer column
+    // as the right operand.
+    ok(&engine, "CREATE TABLE jj (id INT, n INT, j JSONB)");
+    ok(
+        &engine,
+        "INSERT INTO jj VALUES (1, 7, '\"a\"'), (2, 8, '{\"a\":1}')",
+    );
+    assert_eq!(
+        text_rows(&engine, "SELECT id, j ? 'a' FROM jj ORDER BY id"),
+        vec![vec![some("1"), some("t")], vec![some("2"), some("t")]]
+    );
+    assert!(
+        matches!(
+            engine.execute("SELECT j ? n FROM jj WHERE id = 2"),
+            Err(Error::UndefinedFunction(_))
+        ),
+        "integer rhs column must error, got {:?}",
+        engine.execute("SELECT j ? n FROM jj WHERE id = 2")
+    );
+    // The refusal is at analysis time, as in PostgreSQL: it fires
+    // even when no row would execute the operator.
+    assert!(matches!(
+        engine.execute("SELECT j ? 1 FROM jj WHERE false"),
+        Err(Error::UndefinedFunction(_))
+    ));
+    // NULL right operand stays NULL (untyped and text-typed nulls).
+    assert_eq!(
+        one_value(&engine, "SELECT '{\"a\":1}'::jsonb ? NULL::text"),
+        Value::Null
+    );
+    assert_eq!(
+        one_value(&engine, "SELECT '{\"a\":1}'::jsonb ?| NULL::text[]"),
+        Value::Null
+    );
+}
+
+/// fuzzres-35 residuals (PostgreSQL 18.7): div/mod have no
+/// float8/real overloads (42883); integer and numeric forms work.
+#[test]
+fn r35_div_mod_float_overloads_error() {
+    let engine = Engine::in_memory();
+    for sql in [
+        "SELECT div(5.0::float8, 2.0::float8)",
+        "SELECT div(5, 2.0::float8)",
+        "SELECT div(5.0::float8, 2)",
+        "SELECT div(5::real, 2::real)",
+        "SELECT mod(5.0::float8, 2.0::float8)",
+        "SELECT mod(5::real, 2::real)",
+    ] {
+        assert!(
+            matches!(engine.execute(sql), Err(Error::UndefinedFunction(_))),
+            "{sql} must error UndefinedFunction(42883), got {:?}",
+            engine.execute(sql)
+        );
+    }
+    // The refusal is at analysis time, as in PostgreSQL: it fires
+    // even when no row would execute the function.
+    assert!(matches!(
+        engine.execute("SELECT div(5.0::float8, 2.0::float8) WHERE false"),
+        Err(Error::UndefinedFunction(_))
+    ));
+    assert!(matches!(
+        engine.execute("SELECT div(f, 2) FROM (VALUES (1.0::float8)) v(f) WHERE false"),
+        Err(Error::UndefinedFunction(_))
+    ));
+    // Valid neighbours: integer and numeric (untyped decimal
+    // literals are numeric in PostgreSQL).
+    assert_eq!(one_value(&engine, "SELECT div(5, 2)"), Value::Long(2));
+    assert_eq!(one_value(&engine, "SELECT div(-7, 3)"), Value::Long(-2));
+    assert_eq!(one_text(&engine, "SELECT div(7.5, 2.0)::text"), some("3"));
+    assert_eq!(one_text(&engine, "SELECT mod(7.5, 2.0)::text"), some("1.5"));
+    assert_eq!(
+        one_text(&engine, "SELECT div(5::numeric, 2::numeric)::text"),
+        some("2")
+    );
+    assert_eq!(
+        one_text(&engine, "SELECT mod(5::numeric, 2::numeric)::text"),
+        some("1")
+    );
+    assert_eq!(one_value(&engine, "SELECT div(NULL, 2)"), Value::Null);
 }
