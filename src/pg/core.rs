@@ -1123,6 +1123,56 @@ pub(super) fn statement_may_write(sql: &str) -> bool {
     !matches!(word.as_str(), "SELECT" | "SHOW" | "VALUES" | "TABLE")
 }
 
+/// #688 round 4 (speed): allocation-free first-word tests for the
+/// per-execute success path. `classify()` + session locks per
+/// execute measured +2.9% on autocommit INSERT; these scan only
+/// the leading word (after comment stripping, which is a no-op
+/// scan when no comment leads).
+pub(super) fn first_word_is_write_head(sql: &str) -> bool {
+    let s = strip_leading_comments(sql);
+    let end = s
+        .bytes()
+        .take_while(|b| b.is_ascii_alphabetic() || *b == b'_')
+        .count();
+    let word = &s.as_bytes()[..end];
+    [
+        b"INSERT".as_slice(),
+        b"UPDATE",
+        b"DELETE",
+        b"MERGE",
+        b"COPY",
+        b"CREATE",
+        b"DROP",
+        b"ALTER",
+        b"TRUNCATE",
+        b"GRANT",
+        b"REVOKE",
+        b"COMMENT",
+        b"REFRESH",
+        b"CALL",
+        b"DO",
+        b"VACUUM",
+        b"CHECKPOINT",
+        b"CLUSTER",
+        b"REINDEX",
+        b"WITH",
+    ]
+    .iter()
+    .any(|w| word.eq_ignore_ascii_case(w))
+}
+
+/// Whether `sql` is headed by COMMIT or its alias END (plain or
+/// AND CHAIN — both publish; see `stmt_and_chain`).
+pub(super) fn first_word_is_commit_end(sql: &str) -> bool {
+    let s = strip_leading_comments(sql);
+    let end = s
+        .bytes()
+        .take_while(|b| b.is_ascii_alphabetic() || *b == b'_')
+        .count();
+    let word = &s.as_bytes()[..end];
+    word.eq_ignore_ascii_case(b"COMMIT") || word.eq_ignore_ascii_case(b"END")
+}
+
 /// #688 round 3: SQLSTATEs whose documented promise is "retry
 /// safely — nothing was applied" (error-codes.mdx "Can you
 /// retry?"). `08006` is deliberately absent: it already means

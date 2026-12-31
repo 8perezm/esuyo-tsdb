@@ -5712,3 +5712,59 @@ async fn gw688_flush_split_cancel_after_prefix_is_40003() {
     gw.shutdown().await;
     cluster.proxy.shutdown().await;
 }
+
+/// #688 round 4 (B3): through the gateway, a rolled-back staged
+/// INSERT followed by a retry-safe timeout in the same simple
+/// Query must stay `57014` — the server's counter decides
+/// single-backend errors; the gateway must not infer a commit
+/// from the INSERT CommandComplete (round 3's tag scan did).
+/// Companion A1 shape: COMMIT AND CHAIN publishes, so the same
+/// timeout after it must be `40003` (relayed unchanged from the
+/// server, which now counts the chained publish).
+#[tokio::test(flavor = "multi_thread")]
+async fn gw688_rollback_stays_57014_and_chain_is_40003_r4() {
+    let cluster = Cluster3::start().await;
+    let gw = start(gw_config(&cluster, AuthMode::Trust, None, 1000))
+        .await
+        .expect("gateway");
+    let addr = gw.local_addr();
+    let mut raw = RawClient::connect(addr).await;
+    let slow = "SELECT count(*) FROM generate_series(1, 90000) a, \
+                generate_series(1, 90000) b";
+    for (table, publish, expect) in [
+        ("r4b3", "ROLLBACK", "57014"),
+        ("r4a1", "COMMIT AND CHAIN", "40003"),
+    ] {
+        let msgs = raw
+            .roundtrip(&[query_frame(&format!(
+                "CREATE TABLE {table} (ts TIMESTAMP, sym SYMBOL, qty LONG)"
+            ))])
+            .await;
+        assert!(error_code(&msgs).is_none(), "create {table}: {msgs:?}");
+        let sql = format!(
+            "BEGIN; INSERT INTO {table} VALUES ('2026-12-11 10:00:00', 'A', 1); \
+             {publish}; SET statement_timeout = 1; {slow}"
+        );
+        let msgs = raw.roundtrip(&[query_frame(&sql)]).await;
+        assert_eq!(
+            error_code(&msgs).as_deref(),
+            Some(expect),
+            "{publish} through gateway: {msgs:?}"
+        );
+        let _ = raw
+            .roundtrip(&[query_frame("SET statement_timeout = 0")])
+            .await;
+        let _ = raw.roundtrip(&[query_frame("ROLLBACK")]).await;
+        let want = if expect == "40003" { 1 } else { 0 };
+        assert_eq!(
+            engine_count(
+                &cluster.leader.engine,
+                &format!("SELECT count(*) FROM {table}")
+            ),
+            want,
+            "{publish}: leader rows"
+        );
+    }
+    gw.shutdown().await;
+    cluster.proxy.shutdown().await;
+}

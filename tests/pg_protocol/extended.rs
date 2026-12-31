@@ -2573,17 +2573,23 @@ async fn coalesced_insert_cancel_after_prefix_is_40003_with_completes() {
         assert!(Instant::now() < deadline, "insert-many pause never reached");
         tokio::time::sleep(Duration::from_millis(5)).await;
     }
-    // Real CancelRequest on a second connection, then release.
-    let mut cancel = TcpStream::connect(addr).await.expect("cancel connect");
-    let mut pkt = Vec::new();
-    pkt.extend_from_slice(&16i32.to_be_bytes());
-    pkt.extend_from_slice(&80877102i32.to_be_bytes());
-    pkt.extend_from_slice(&backend_pid.to_be_bytes());
-    pkt.extend_from_slice(&backend_secret.to_be_bytes());
-    cancel.write_all(&pkt).await.expect("write cancel");
-    // Let the cancel watcher set the token before releasing the
-    // build, so the cancel lands exactly at the 512 boundary.
-    tokio::time::sleep(Duration::from_millis(100)).await;
+    // Real CancelRequests on second connections, then release.
+    // Round 4 (flake fix): send repeatedly while parked — under
+    // load a single cancel + fixed settle lost the race to the
+    // release (the build then ran to completion: 8/10 failures in
+    // review). Cancels are idempotent and the build stays parked,
+    // so by release time the token is certainly latched. The
+    // assertions (512 completes, 40003) are unchanged.
+    for _ in 0..20 {
+        let mut cancel = TcpStream::connect(addr).await.expect("cancel connect");
+        let mut pkt = Vec::new();
+        pkt.extend_from_slice(&16i32.to_be_bytes());
+        pkt.extend_from_slice(&80877102i32.to_be_bytes());
+        pkt.extend_from_slice(&backend_pid.to_be_bytes());
+        pkt.extend_from_slice(&backend_secret.to_be_bytes());
+        cancel.write_all(&pkt).await.expect("write cancel");
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
     release_insert_many_pause();
 
     let msgs = read_until_ready(&mut stream).await;
@@ -2670,14 +2676,18 @@ async fn coalesced_insert_cancel_after_prefix_is_40003_with_completes() {
         );
         tokio::time::sleep(Duration::from_millis(5)).await;
     }
-    let mut cancel = TcpStream::connect(addr).await.expect("cancel connect");
-    let mut pkt = Vec::new();
-    pkt.extend_from_slice(&16i32.to_be_bytes());
-    pkt.extend_from_slice(&80877102i32.to_be_bytes());
-    pkt.extend_from_slice(&backend_pid.to_be_bytes());
-    pkt.extend_from_slice(&backend_secret.to_be_bytes());
-    cancel.write_all(&pkt).await.expect("write cancel");
-    tokio::time::sleep(Duration::from_millis(100)).await;
+    // Repeated idempotent cancels while parked (round 4 flake
+    // fix, same rationale as phase 1 above).
+    for _ in 0..20 {
+        let mut cancel = TcpStream::connect(addr).await.expect("cancel connect");
+        let mut pkt = Vec::new();
+        pkt.extend_from_slice(&16i32.to_be_bytes());
+        pkt.extend_from_slice(&80877102i32.to_be_bytes());
+        pkt.extend_from_slice(&backend_pid.to_be_bytes());
+        pkt.extend_from_slice(&backend_secret.to_be_bytes());
+        cancel.write_all(&pkt).await.expect("write cancel");
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
     release_insert_many_pause();
 
     let msgs2 = read_until_ready(&mut stream).await;
@@ -2701,5 +2711,242 @@ async fn coalesced_insert_cancel_after_prefix_is_40003_with_completes() {
     let rows = engine_value_rows(&engine, "SELECT count(*) FROM t688f");
     assert_eq!(rows, vec![vec![Value::Long(512 + 64)]]);
 
+    handle.shutdown().await;
+}
+
+/// #688 round 4: the fault-inject query pause is a process-global
+/// (engine-keyed) arm, so the two chained-publish tests below must
+/// never overlap each other inside one test binary. An atomic
+/// spinlock (not a std Mutex) because the guard is held across
+/// awaits for the whole test.
+static CHAIN_PAUSE_BUSY: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+struct ChainPauseGuard;
+
+impl Drop for ChainPauseGuard {
+    fn drop(&mut self) {
+        CHAIN_PAUSE_BUSY.store(false, std::sync::atomic::Ordering::SeqCst);
+    }
+}
+
+async fn lock_chain_pause_688() -> ChainPauseGuard {
+    while CHAIN_PAUSE_BUSY.swap(true, std::sync::atomic::Ordering::SeqCst) {
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    ChainPauseGuard
+}
+
+/// Releases the query pause on drop, so a failed assert mid-test
+/// cannot leave a statement parked in the in-process server.
+struct ReleaseQueryPauseOnDrop;
+
+impl Drop for ReleaseQueryPauseOnDrop {
+    fn drop(&mut self) {
+        release_query_pause();
+    }
+}
+
+async fn wait_query_pause_reached_688() {
+    let deadline = Instant::now() + Duration::from_secs(15);
+    while !query_pause_reached() {
+        assert!(
+            Instant::now() < deadline,
+            "parked SELECT never reached the query pause"
+        );
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+}
+
+/// Real CancelRequests on second connections, sent repeatedly
+/// while the statement is provably parked (idempotent; same
+/// rationale as the coalesced test above), so by release time the
+/// backend's cancel token is certainly latched.
+async fn cancel_backend_repeated_688(addr: SocketAddr, backend_pid: i32, backend_secret: i32) {
+    for _ in 0..10 {
+        let mut cancel = TcpStream::connect(addr).await.expect("cancel connect");
+        let mut pkt = Vec::new();
+        pkt.extend_from_slice(&16i32.to_be_bytes());
+        pkt.extend_from_slice(&80877102i32.to_be_bytes());
+        pkt.extend_from_slice(&backend_pid.to_be_bytes());
+        pkt.extend_from_slice(&backend_secret.to_be_bytes());
+        cancel.write_all(&pkt).await.expect("write cancel");
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+}
+
+fn backend_key_688(startup: &[(u8, Vec<u8>)]) -> (i32, i32) {
+    startup
+        .iter()
+        .find(|(kind, _)| *kind == b'K')
+        .map(|(_, p)| {
+            (
+                i32::from_be_bytes(p[0..4].try_into().unwrap()),
+                i32::from_be_bytes(p[4..8].try_into().unwrap()),
+            )
+        })
+        .expect("BackendKeyData in startup messages")
+}
+
+/// #688 round 4 (A1): COMMIT/END AND CHAIN publishes the implicit
+/// segment exactly like a plain COMMIT — a retry-safe error later
+/// in the same simple Query string must be 40003, never 57014.
+/// The retry-safe fault is a real client CancelRequest against a
+/// SELECT parked at the fault-inject query pause (deterministic:
+/// the cancel is sent only after `query_pause_reached`, and the
+/// SELECT cannot finish while parked). The previous draft used
+/// `statement_timeout = 1` plus a slow cross-join, but the 1 ms
+/// timeout races under suite-parallel load (it can fire during
+/// the COMMIT publish itself, before the segment counts), which
+/// flaked the whole pg_protocol suite. Plain COMMIT/END are the
+/// controls (already correct in round 3); ROLLBACK AND CHAIN
+/// publishes nothing and must stay 57014.
+#[tokio::test(flavor = "multi_thread")]
+async fn commit_and_chain_publish_counts_688_r4() {
+    let _serial = lock_chain_pause_688().await;
+    let dir = tempfile::tempdir().expect("tempdir");
+    let engine = Arc::new(Engine::open(dir.path()).expect("open disk engine"));
+    let (addr, handle) = start_server(engine.clone(), AuthMode::Trust, None).await;
+    let (mut stream, startup) = raw_connect(addr, "esuyo").await;
+    let (backend_pid, backend_secret) = backend_key_688(&startup);
+    let slow = "SELECT count(*) FROM generate_series(1, 90000) a, \
+                generate_series(1, 90000) b";
+    for (i, publish) in [
+        "COMMIT AND CHAIN",
+        "END AND CHAIN",
+        "COMMIT",
+        "END",
+        "ROLLBACK AND CHAIN",
+    ]
+    .iter()
+    .enumerate()
+    {
+        let table = format!("t688r4_{i}");
+        engine
+            .execute(&format!(
+                "CREATE TABLE {table} (ts TIMESTAMP, sym SYMBOL, qty LONG)"
+            ))
+            .expect("create");
+        let sql = format!(
+            "INSERT INTO {table} VALUES ('2026-12-11 10:00:00', 'A', 1); \
+             {publish}; {slow}"
+        );
+        // Arm the pause for the next SELECT on this engine, send
+        // the string without reading yet, cancel while the SELECT
+        // is provably parked, then release. The INSERT and the
+        // publish statement complete before the SELECT parks, so
+        // the segment accounting under test is already settled.
+        arm_query_pause_next_for_engine(&engine);
+        let pause_guard = ReleaseQueryPauseOnDrop;
+        stream
+            .write_all(&frame(b'Q', &cstr(&sql)))
+            .await
+            .expect("write query");
+        wait_query_pause_reached_688().await;
+        cancel_backend_repeated_688(addr, backend_pid, backend_secret).await;
+        release_query_pause();
+        drop(pause_guard);
+        let msgs = read_until_ready(&mut stream).await;
+        let is_rollback = publish.starts_with("ROLLBACK");
+        let expect_code = if is_rollback { "57014" } else { "40003" };
+        assert_eq!(
+            error_code(&msgs).as_deref(),
+            Some(expect_code),
+            "{publish}: tags={:?} msgs={msgs:?}",
+            msgs.iter()
+                .filter(|(k, _)| *k == b'C')
+                .map(|(_, p)| String::from_utf8_lossy(p)
+                    .trim_end_matches('\0')
+                    .to_string())
+                .collect::<Vec<_>>()
+        );
+        let _ = raw_simple(&mut stream, "ROLLBACK").await;
+        let rows = engine_value_rows(&engine, &format!("SELECT count(*) FROM {table}"));
+        assert_eq!(
+            rows,
+            vec![vec![Value::Long(if is_rollback { 0 } else { 1 })]],
+            "{publish}: committed rows"
+        );
+    }
+    handle.shutdown().await;
+}
+
+/// #688 round 4 (A2): in an extended pipeline, COMMIT AND CHAIN
+/// publishing a staged INSERT counts for the cycle — cancelling
+/// the following SELECT (parked at the query pause; see the A1
+/// test for why this replaces the 1 ms statement_timeout) must
+/// surface 40003, never 57014.
+#[tokio::test(flavor = "multi_thread")]
+async fn extended_commit_and_chain_publish_counts_688_r4() {
+    let _serial = lock_chain_pause_688().await;
+    let dir = tempfile::tempdir().expect("tempdir");
+    let engine = Arc::new(Engine::open(dir.path()).expect("open disk engine"));
+    engine
+        .execute("CREATE TABLE t688r4x (ts TIMESTAMP, sym SYMBOL, qty LONG)")
+        .expect("create");
+    let (addr, handle) = start_server(engine.clone(), AuthMode::Trust, None).await;
+    let (mut stream, startup) = raw_connect(addr, "esuyo").await;
+    let (backend_pid, backend_secret) = backend_key_688(&startup);
+    // Arm before the pipeline is written: BEGIN / INSERT /
+    // COMMIT AND CHAIN are not SELECTs, so the pause lands on
+    // the trailing SELECT — after BEGIN, INSERT and the chained
+    // publish have completed. Cancel it while parked, then
+    // release and read the cycle's responses.
+    arm_query_pause_next_for_engine(&engine);
+    let pause_guard = ReleaseQueryPauseOnDrop;
+
+    let mut wire = Vec::new();
+    for sql in ["BEGIN", "COMMIT AND CHAIN"] {
+        wire.extend(parse_msg("", sql, &[]));
+        wire.extend(bind_msg("", "", &[], &[], &[]));
+        wire.extend(execute_msg("", 0));
+        if sql == "BEGIN" {
+            wire.extend(parse_msg(
+                "",
+                "INSERT INTO t688r4x VALUES ($1, $2, $3)",
+                &[0, 0, 0],
+            ));
+            wire.extend(bind_msg(
+                "",
+                "",
+                &[0, 0, 0],
+                &[
+                    Some(b"2026-12-11 10:00:00".to_vec()),
+                    Some(b"A".to_vec()),
+                    Some(b"1".to_vec()),
+                ],
+                &[],
+            ));
+            wire.extend(execute_msg("", 0));
+        }
+    }
+    wire.extend(parse_msg(
+        "",
+        "SELECT count(*) FROM generate_series(1, 90000) a, \
+         generate_series(1, 90000) b",
+        &[],
+    ));
+    wire.extend(bind_msg("", "", &[], &[], &[]));
+    wire.extend(execute_msg("", 0));
+    wire.extend(sync_msg());
+    stream.write_all(&wire).await.expect("write pipeline");
+    wait_query_pause_reached_688().await;
+    cancel_backend_repeated_688(addr, backend_pid, backend_secret).await;
+    release_query_pause();
+    drop(pause_guard);
+    let msgs = read_until_ready(&mut stream).await;
+    assert_eq!(
+        count_kind(&msgs, b'C'),
+        3,
+        "BEGIN, INSERT and COMMIT completes before the failure: {msgs:?}"
+    );
+    assert_eq!(
+        error_code(&msgs).as_deref(),
+        Some("40003"),
+        "COMMIT AND CHAIN published the staged INSERT; the cancel \
+         must not invite resending the pipeline: {msgs:?}"
+    );
+    let _ = raw_simple(&mut stream, "ROLLBACK").await;
+    let rows = engine_value_rows(&engine, "SELECT count(*) FROM t688r4x");
+    assert_eq!(rows, vec![vec![Value::Long(1)]]);
     handle.shutdown().await;
 }

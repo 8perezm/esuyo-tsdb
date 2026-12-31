@@ -1880,16 +1880,16 @@ impl SimpleQueryHandler for Backend {
         // A simple Query is a sync point: pending deferred extended
         // executes (if a client interleaved them) flush first.
         flush_deferred(&self.inner, client).await?;
+        // #688 rounds 3/4: a simple Query is its own request; the
+        // extended cycle the flush above belonged to ends here
+        // (the string's own accounting is local, below).
+        cycle_committed_counter(client).store(0, std::sync::atomic::Ordering::Relaxed);
         {
             let session = session_state(client, &self.inner.engine);
             let mut g = lock_session(&session);
             g.skip_until_sync = false;
             g.deferred_binds_credit = 0;
             g.deferred_execute_seq = 0;
-            // #688 round 3: a simple Query is its own request; the
-            // extended cycle the flush above belonged to ends here
-            // (the string's own accounting is local, below).
-            g.cycle_committed_writes = 0;
             g.deferred_no_data.clear();
             g.deferred_parse_complete_after.clear();
             g.ext_notify_pumped = false;
@@ -2010,9 +2010,9 @@ impl SimpleQueryHandler for Backend {
         // 40003 (post-loop) when this is non-zero.
         let mut committed_in_request: usize = 0;
         let mut segment_writes: usize = 0;
-        let piece_is_write = |piece: &str| {
-            matches!(classify(piece), SessionCmd::Other) && statement_may_write(piece)
-        };
+        // Round 4 (speed): first-word scan instead of a full
+        // `classify()` per piece on the success path.
+        let piece_is_write = |piece: &str| first_word_is_write_head(piece);
         for piece in &pieces {
             clear_aborted_for_rollback_to(client, piece);
             if !multi {
@@ -2060,6 +2060,12 @@ impl SimpleQueryHandler for Backend {
                     let chained_start = matches!(resp, Response::TransactionStart(_));
                     responses.push(resp);
                     if chained_start {
+                        // Round 4 (A1): COMMIT/END AND CHAIN publishes
+                        // the segment exactly like a plain COMMIT,
+                        // then opens the next block — the staged
+                        // writes are committed-in-request from here.
+                        committed_in_request += segment_writes;
+                        segment_writes = 0;
                         seg = SimpleSeg::Explicit;
                     } else if was_implicit {
                         seg = SimpleSeg::None;

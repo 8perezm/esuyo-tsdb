@@ -1280,16 +1280,11 @@ impl CopyHandler for EsuyoCopyHandler {
         if committed > 0 {
             if client.transaction_status() == TransactionStatus::Transaction {
                 lock_session(&session).wrote_in_tx = true;
-            } else if error.is_none()
-                && !self
-                    .inner
-                    .engine
-                    .explicit_tx_is_active(lock_session(&session).seq_session_id)
-            {
-                // #688 round 3: an autocommit COPY that landed is a
-                // committed execute of this cycle (COPY inside a
+            } else if error.is_none() && client.transaction_status() == TransactionStatus::Idle {
+                // #688 rounds 3/4: an autocommit COPY that landed is
+                // a committed execute of this cycle (COPY inside a
                 // pipeline; staged COPYs count only at COMMIT).
-                lock_session(&session).cycle_committed_writes += 1;
+                cycle_committed_counter(client).fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             }
             if let Some(state) = self.inner.replication_state() {
                 let _ = client
@@ -1319,7 +1314,8 @@ impl CopyHandler for EsuyoCopyHandler {
                 // #688 round 3: a retry-safe COPY failure after an
                 // earlier committed execute of this cycle must not
                 // invite resending the cycle.
-                let committed_before = lock_session(&session).cycle_committed_writes;
+                let committed_before =
+                    cycle_committed_counter(client).load(std::sync::atomic::Ordering::Relaxed);
                 let info = rewrite_retry_safe(&info, committed_before).unwrap_or(info);
                 Err(PgWireError::UserError(Box::new(info)))
             }

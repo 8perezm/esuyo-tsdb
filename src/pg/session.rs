@@ -279,18 +279,6 @@ pub(super) struct SessionState {
     /// pipeline are consumed silently until Sync (PostgreSQL
     /// pipeline error semantics).
     pub(super) skip_until_sync: bool,
-    /// #688 round 3: executes of the current Sync cycle (extended
-    /// protocol) that committed as autocommit writes. Set by
-    /// `flush_deferred` (per committed execute), `do_query` (per
-    /// non-deferred write execute / COMMIT of staged writes) and
-    /// COPY finish; reset at Sync and at a simple Query. While it
-    /// is non-zero, no error in this cycle may carry a retry-safe
-    /// SQLSTATE: the client already holds CommandCompletes for
-    /// those executes, and a retry-safe code would invite resending
-    /// the request and duplicating them. Writes staged inside an
-    /// explicit transaction do not count (nothing is committed
-    /// until COMMIT, and an error aborts the block whole).
-    pub(super) cycle_committed_writes: usize,
     /// Sequence number assigned to the next deferred execute in
     /// this sync cycle (reset at Sync / simple Query). Describe
     /// markers and batch `first_seq` s are expressed in it.
@@ -474,6 +462,29 @@ pub(super) fn resolve_role_limits(
             None => engine.session_guc_reset(sid, Some(guc)),
         }
     }
+}
+
+/// #688 round 3/4: committed autocommit write executes of the
+/// current Sync cycle, as a lock-free counter in its own session
+/// extension (round 4: the per-execute success path must not pay
+/// session-mutex round trips — reads happen only on error paths,
+/// the one atomic add per successful write execute is the whole
+/// success-path cost). Writes staged inside an explicit
+/// transaction do not count; a COMMIT/END (incl. AND CHAIN)
+/// publishing them does. Reset at Sync and at a simple Query.
+pub(super) struct CycleCommittedWrites(pub(super) Arc<std::sync::atomic::AtomicUsize>);
+
+pub(super) fn cycle_committed_counter<C>(client: &C) -> Arc<std::sync::atomic::AtomicUsize>
+where
+    C: ClientInfo,
+{
+    client
+        .session_extensions()
+        .get_or_insert_with(|| {
+            CycleCommittedWrites(Arc::new(std::sync::atomic::AtomicUsize::new(0)))
+        })
+        .0
+        .clone()
 }
 
 pub(super) fn session_state<C>(
