@@ -338,14 +338,14 @@ async fn ack_mode_timeout_then_success_with_replica() {
     // and applied locally (documented ack-mode semantics).
     let create_err = leader.execute("CREATE TABLE trades (ts TIMESTAMP, sym SYMBOL, px DOUBLE)");
     assert!(
-        matches!(create_err, Err(Error::Repl(ref m)) if m.contains("ack-mode")),
-        "expected ack timeout on create, got {create_err:?}"
+        matches!(create_err, Err(Error::OutcomeUnknown(ref m)) if m.contains("ack-mode")),
+        "expected ack timeout (unknown outcome, #688) on create, got {create_err:?}"
     );
     // No replica connected: ack wait times out (record still logged+applied).
     let err = leader.execute("INSERT INTO trades VALUES ('2026-12-11 10:00:00', 'AAPL', 1.0)");
     assert!(
-        matches!(err, Err(Error::Repl(ref m)) if m.contains("ack-mode")),
-        "expected ack timeout, got {err:?}"
+        matches!(err, Err(Error::OutcomeUnknown(ref m)) if m.contains("ack-mode")),
+        "expected ack timeout (unknown outcome, #688), got {err:?}"
     );
     assert_eq!(
         count(&leader, "trades"),

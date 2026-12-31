@@ -81,7 +81,7 @@ Handle errors as with any database:
 |---|---|
 | A dropped connection or `08006` on a `SELECT` | Run the read again |
 | `57P03` no leader available | Wait, then retry |
-| `08006`, `25006`, `40001` or a timeout on a write | Check whether the write is there, or repeat it with `ON CONFLICT` |
+| `08006`, `25006`, `40003` or a timeout on a write | Check whether the write is there, or repeat it with `ON CONFLICT` |
 | Constraint, type or syntax errors | Fix the statement |
 
 A transaction or a `COPY` stays on one node. If it is interrupted, check whether it

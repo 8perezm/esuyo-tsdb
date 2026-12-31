@@ -69,7 +69,7 @@ that it still applies after a failover.
 If no replica answers within `--ack-timeout-ms` (default 5000), you get:
 
 ```text
-ERROR:  replication error: ack-mode replicas=1 timeout after 2000ms waiting for seq 7; the record is logged and applied locally but was not acknowledged by enough replicas
+ERROR:  outcome unknown: ack-mode replicas=1 timeout after 2000ms waiting for seq 7; the record is logged and applied locally but was not acknowledged by enough replicas; check whether the write applied before retrying
 ```
 
 The write **is stored on the leader** and reaches replicas when they return. Do

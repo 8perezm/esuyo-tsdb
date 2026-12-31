@@ -205,6 +205,7 @@ where
                         )
                     },
                     true,
+                    true,
                 )
                 .await
                 {
@@ -261,7 +262,7 @@ where
                     Some(tok.as_ref()),
                 )
             });
-            match await_blocking_with_grace(handle, &token).await {
+            match await_blocking_with_grace(handle, &token, true).await {
                 Ok(Some(Ok(out))) => break Outcome::Done(out.per_execute_rows),
                 Ok(Some(Err(f))) => {
                     if matches!(f.error, EngineError::SchemaChanged(_))

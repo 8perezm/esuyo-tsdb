@@ -2475,3 +2475,40 @@ async fn savepoint_epoch_ownership_633_634_635() {
 
     handle.shutdown().await;
 }
+
+/// #688: a DELETE interrupted after its commit journal is durable
+/// is a real unknown outcome — the delete may roll forward on
+/// recovery, so the wire must answer 40003
+/// (statement_completion_unknown), never the auto-retried 40001.
+#[tokio::test(flavor = "multi_thread")]
+async fn outcome_unknown_delete_on_the_wire_is_40003() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let engine = Arc::new(Engine::open(dir.path()).expect("open disk engine"));
+    engine
+        .execute("CREATE TABLE t688 (ts TIMESTAMP, sym SYMBOL, qty LONG)")
+        .expect("create");
+    engine
+        .execute(
+            "INSERT INTO t688 VALUES ('2026-12-11 10:00:00', 'A', 1), \
+             ('2026-12-11 10:01:00', 'B', 2)",
+        )
+        .expect("seed");
+    let (addr, handle) = start_server(engine, AuthMode::Trust, None).await;
+    let mut client = connect_ok(addr, "esuyo", None).await;
+
+    set_delete_fault(DELETE_FAULT_AFTER_JOURNAL);
+    let res = client.simple_query("DELETE FROM t688").await;
+    delete_fault_checkpoint_disarm();
+    let err = res.expect_err("post-marker DELETE fault must fail the statement");
+    assert_eq!(
+        db_code(&err).as_deref(),
+        Some("40003"),
+        "unknown outcome on the wire must be 40003, got {err:?}"
+    );
+
+    // Autocommit failure: the connection stays usable and idle.
+    let rows = simple_text_rows(&mut client, "SELECT count(*) FROM t688").await;
+    assert_eq!(rows.len(), 1, "connection usable after 40003: {rows:?}");
+
+    handle.shutdown().await;
+}

@@ -1785,7 +1785,7 @@ impl CopyTxState {
             // submit but BEFORE awaiting the reply — the previous
             // code dropped them after the reply, so the apply could
             // never acquire the guard and every Raft COPY commit
-            // timed out after 10s (E40001 outcome unknown).
+            // timed out after 10s (outcome unknown).
             // Log order is the serialization point; gate + barrier
             // still hold off new writers until the apply wait ends.
             drop(_commit);

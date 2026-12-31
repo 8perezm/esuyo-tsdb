@@ -64,7 +64,7 @@ except Exception:  # pragma: no cover - pure helpers must import without it
 BIN_HEADER = b"PGCOPY\n\xff\r\n\x00" + (0).to_bytes(4, "big") + (0).to_bytes(4, "big")
 
 # A write whose outcome is unknown may have committed; a rejected one must not.
-UNKNOWN_SQLSTATES = {"25006", "40001", "08000", "08003", "08006", "08007"}
+UNKNOWN_SQLSTATES = {"25006", "40003", "08000", "08003", "08006", "08007"}
 UNKNOWN_TEXT = ["not leader", "no leader", "outcome unknown", "connection",
                 "eof", "server closed", "canceling statement", "cancelled",
                 "canceled", "serialization", "consistency error", "timed out",

@@ -30,7 +30,10 @@ use tokio_postgres::{Client, NoTls};
 
 use esuyo_tsdb::pg::{start, AuthMode, PgConfig, ServerHandle};
 
-use esuyo_tsdb::{Engine, QueryResult, Value};
+use esuyo_tsdb::{
+    delete_fault_checkpoint_disarm, set_delete_fault, Engine, QueryResult, Value,
+    DELETE_FAULT_AFTER_JOURNAL,
+};
 mod auth_simple;
 mod binary_types;
 mod extended;

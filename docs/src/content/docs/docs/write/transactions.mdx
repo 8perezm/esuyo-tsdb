@@ -137,12 +137,14 @@ deadlock error.
 
 ## When to retry
 
-`COMMIT` itself can fail, and then nothing from the transaction is stored. A
-deadlock is reported earlier, by the statement that could not get its lock.
+`COMMIT` itself can fail with a schema conflict, and then nothing from the
+transaction is stored. A deadlock is reported earlier, by the statement that
+could not get its lock.
 
 | Error code | Cause | What to do |
 |---|---|---|
 | `40001` | Another session changed or replaced something you had changed | Run the whole transaction again |
+| `40003` | The outcome of the write is unknown; it may or may not have been committed | Check whether the rows are there before running the write again |
 | `23505` | A duplicate key or unique value | Fix the data; do not repeat it unchanged |
 | `40P01` | Deadlock between two transactions | Roll back and run it again |
 
