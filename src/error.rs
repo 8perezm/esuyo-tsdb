@@ -17,10 +17,14 @@ pub enum Error {
     #[error("invalid table or column name: {0:?}")]
     InvalidName(String),
 
-    /// A table or column name whose escaped on-disk file stem exceeds the filesystem NAME_MAX (255 bytes).
+    /// A table or column name whose escaped on-disk file stem, plus the
+    /// longest derived file suffix the engine appends to it, would
+    /// exceed the filesystem NAME_MAX (255 bytes) — see
+    /// `MAX_FILE_STEM_LEN` (208 bytes) in `types.rs` (#581).
     #[error(
-        "table or column name too long: {0:?} (escaped file name exceeds 255 bytes; \
-         shorten the name or remove dots)"
+        "table or column name too long: {0:?} (escaped file name exceeds 208 bytes, \
+         the limit that leaves room for derived file suffixes within \
+         NAME_MAX; shorten the name or remove dots)"
     )]
     NameTooLong(String),
 
@@ -144,6 +148,15 @@ pub enum Error {
     /// `timestamp + integer` must be *refused*, never silently answered.
     #[error("operator does not exist: {0}")]
     UndefinedFunction(String),
+
+    /// An ambiguous function call: overload resolution found more
+    /// than one candidate, e.g. `date_trunc(unknown, unknown)` or
+    /// `to_char(unknown, unknown)`. Mapped to PostgreSQL's `42725`
+    /// (`ambiguous_function`) on the wire; the payload is the full
+    /// PostgreSQL message (`function ... is not unique`), surfaced
+    /// unchanged with no `operator does not exist:` prefix.
+    #[error("{0}")]
+    AmbiguousFunction(String),
 
     /// Division (or modulo) by zero, integer and float alike
     /// (PostgreSQL raises `22012` for float division by zero too,

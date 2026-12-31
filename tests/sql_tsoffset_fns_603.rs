@@ -173,6 +173,42 @@ fn ambiguous_functions_error_like_postgresql() {
 }
 
 #[test]
+fn ambiguous_date_trunc_to_char_messages_match_postgresql() {
+    // PostgreSQL 18.7: these raise 42725 (ambiguous_function, checked
+    // in the pg wire unit test) with exactly this message — no
+    // "operator does not exist:" prefix.
+    let e = Engine::in_memory();
+    let cases: Vec<(String, &str)> = vec![
+        (
+            format!("SELECT date_trunc('day','{T}')"),
+            "function date_trunc(unknown, unknown) is not unique",
+        ),
+        (
+            format!("SELECT date_trunc('hour','{T}')"),
+            "function date_trunc(unknown, unknown) is not unique",
+        ),
+        (
+            format!("SELECT to_char('{T}','YYYY-MM-DD HH24:MI:SS')"),
+            "function to_char(unknown, unknown) is not unique",
+        ),
+    ];
+    assert_eq!(cases.len(), 3);
+    for (sql, want) in &cases {
+        match e.execute(sql) {
+            Err(err) => assert_eq!(err.to_string(), *want, "{sql}"),
+            Ok(other) => panic!("expected error for {sql:?}, got {other:?}"),
+        }
+    }
+    // Typed controls still work.
+    assert!(e
+        .execute("SELECT date_trunc('day', TIMESTAMP '2024-01-15 12:00:00')")
+        .is_ok());
+    assert!(e
+        .execute("SELECT to_char(TIMESTAMP '2024-01-15 12:00:00','YYYY-MM-DD')")
+        .is_ok());
+}
+
+#[test]
 fn generate_series_untyped_bounds_resolve_timestamptz() {
     let e = Engine::in_memory();
     assert_eq!(

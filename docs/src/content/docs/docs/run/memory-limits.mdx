@@ -33,11 +33,11 @@ ERROR:  53200: result would exceed the per-statement memory limit: query require
 
 To make it fit:
 
-- Narrow the time range with a [time filter](/docs/query/time-filters/).
+- Narrow the time range with a [time filter](/tsdb/docs/query/time-filters/).
 - Add `LIMIT` to an `ORDER BY`. On the same server,
   `SELECT v FROM ticks ORDER BY v DESC LIMIT 2` succeeds.
 - Select only the columns you need.
-- Summarize with [bars](/docs/query/bars/) instead of returning raw rows.
+- Summarize with [bars](/tsdb/docs/query/bars/) instead of returning raw rows.
 
 `count(*)`, `max` and similar totals over the same 400,000 rows also succeed.
 
@@ -60,6 +60,6 @@ the limit for a session; a superuser can also raise it or set it to `0`.
 
 <Aside type="tip">
 Leave free memory on the machine for the rest of the server, and give applications
-an ordinary [role](/docs/run/users-and-privileges/), so that their limit is
+an ordinary [role](/tsdb/docs/run/users-and-privileges/), so that their limit is
 fixed.
 </Aside>

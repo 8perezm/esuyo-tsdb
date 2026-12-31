@@ -75,7 +75,7 @@ with conn.transaction():
                 (datetime(2026, 12, 11, 12, 0), "freezer", -20.0))
 ```
 
-See [transactions](/docs/write/transactions/) for how they work.
+See [transactions](/tsdb/docs/write/transactions/) for how they work.
 
 ## Bulk loading
 
@@ -100,7 +100,7 @@ with open("readings.csv", "rb") as f, cur.copy(
 ```
 
 A `COPY` loads all of its rows or none. Binary format
-(`FORMAT BINARY`) works too. See [COPY](/docs/write/copy/).
+(`FORMAT BINARY`) works too. See [COPY](/tsdb/docs/write/copy/).
 
 ## Connection pooling
 

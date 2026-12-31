@@ -22,7 +22,7 @@ CREATE ROLE dashboard LOGIN PASSWORD 'Read-only-pass-1!';
 GRANT SELECT ON readings TO dashboard;
 ```
 
-See [users and privileges](/docs/run/users-and-privileges/).
+See [users and privileges](/tsdb/docs/run/users-and-privileges/).
 
 ## Add the data source
 
@@ -75,7 +75,7 @@ ORDER BY 1, 2;
 (4 rows)
 ```
 
-See [bars](/docs/query/bars/) for more about `SAMPLE BY`.
+See [bars](/tsdb/docs/query/bars/) for more about `SAMPLE BY`.
 
 Grafana's own grouping macros work too:
 

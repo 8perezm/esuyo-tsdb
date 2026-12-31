@@ -134,7 +134,17 @@ fn wait_index_ready(engine: &Engine, probe_sql: &str, idx: &str) {
 }
 
 /// Find a file whose name ends with `suffix` anywhere under `dir`.
+///
+/// Deterministic pick (#679, same fix as `text_storage.rs`):
+/// collect every match, then prefer a real partition over the
+/// empty `1970.01.01` schema stamp, a non-empty file over a
+/// zero-length one, and the greatest path among the rest —
+/// never the first entry the directory happens to list, which
+/// on disk is often the stamp. Stamp/empty matches are still
+/// returned when nothing else exists, so existence checks
+/// (`is_some`/`is_none`) are unchanged.
 fn find_file(dir: &std::path::Path, suffix: &str) -> Option<std::path::PathBuf> {
+    let mut matches: Vec<std::path::PathBuf> = Vec::new();
     let mut stack = vec![dir.to_path_buf()];
     while let Some(d) = stack.pop() {
         let Ok(entries) = std::fs::read_dir(&d) else {
@@ -149,11 +159,34 @@ fn find_file(dir: &std::path::Path, suffix: &str) -> Option<std::path::PathBuf> 
                 .and_then(|n| n.to_str())
                 .is_some_and(|n| n.ends_with(suffix))
             {
-                return Some(path);
+                matches.push(path);
             }
         }
     }
-    None
+    if matches.is_empty() {
+        return None;
+    }
+    matches.sort();
+    let stamp = std::ffi::OsStr::new("1970.01.01");
+    let non_stamp: Vec<std::path::PathBuf> = matches
+        .iter()
+        .filter(|p| !p.components().any(|c| c.as_os_str() == stamp))
+        .cloned()
+        .collect();
+    let mut pool = if non_stamp.is_empty() {
+        matches
+    } else {
+        non_stamp
+    };
+    let non_empty: Vec<std::path::PathBuf> = pool
+        .iter()
+        .filter(|p| std::fs::metadata(p).is_ok_and(|m| m.len() > 0))
+        .cloned()
+        .collect();
+    if !non_empty.is_empty() {
+        pool = non_empty;
+    }
+    pool.into_iter().last()
 }
 
 // ---------------------------------------------------------------------------

@@ -182,6 +182,16 @@ impl Engine {
     /// persisting it to `<root>/.views/<name>.sql` on disk engines
     /// (atomic temp-file + rename + fsync, like `.primarykey`).
     pub(crate) fn store_view(&self, name: &str, query_sql: &str) -> Result<()> {
+        // View names do not pass through `validate_name`, so the raw
+        // name lands in `<name>.sql` / `<name>.sql.tmp` unchecked
+        // (#581 round 2 enumeration). Refuse names whose longest
+        // derived file (`.sql.tmp`, 8 bytes) would exceed NAME_MAX,
+        // with the same clear length error as table/column names,
+        // instead of an OS io error part-way through CREATE VIEW.
+        // Every name that works today (≤247 bytes) stays legal.
+        if name.len() + ".sql.tmp".len() > crate::types::NAME_MAX_LEN {
+            return Err(Error::NameTooLong(name.to_string()));
+        }
         if let Some(dir) = self.views_dir() {
             crate::partition::create_dir_all_synced(&dir)?;
             let path = dir.join(format!("{name}.sql"));

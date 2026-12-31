@@ -4,9 +4,11 @@ import starlight from '@astrojs/starlight';
 import codeTheme from './src/styles/code-theme.mjs';
 import { GITHUB_URL } from './src/site.mjs';
 
-// The product page is served at / and the documentation at /docs.
+// Served under /tsdb: the product page at /tsdb/, the documentation at /tsdb/docs/.
+// The proxy strips /tsdb/ before the request reaches the container.
 export default defineConfig({
-  site: 'https://tsdb.esuyo.com',
+  site: 'https://esuyo.com',
+  base: '/tsdb/',
   trailingSlash: 'always',
   integrations: [
     starlight({

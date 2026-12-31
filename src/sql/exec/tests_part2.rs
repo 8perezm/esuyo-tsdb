@@ -2992,16 +2992,71 @@ fn deferred_delete_holds_no_guard_while_seal_pub_busy_382b() {
         let _ = done2.send(true);
         eng2.execute("DELETE FROM td2 WHERE sym = 'B'")
     });
-    // loser signals it is about to execute; give it time to reach
-    // the closure try-lock retry loop, then sample the registry.
+    // Loser signals it is about to execute. #671: do not sample
+    // the registry once after a fixed sleep. The deferred path
+    // try-locks the td2 guards on every retry attempt and drops
+    // them when the seal_publish try-lock misses, so a single
+    // sample can catch a guard that was registered <1 ms earlier
+    // (`held_ms=0`) and is already being released — that sample
+    // proves nothing about holding a guard *while waiting*. Poll
+    // for a sustained window while the winner stays parked and
+    // fail only on a guard held continuously across that window
+    // (the round-15 bug this test guards against held its guard
+    // for the whole park), never on a transient try-lock.
     let _ = done_rx.recv_timeout(Duration::from_secs(5));
-    std::thread::sleep(Duration::from_millis(700));
-    let dump = crate::rt_watchdog::dump_holders(Duration::ZERO);
-    let td2_regs: Vec<&str> = dump
-        .lines()
-        .filter(|ln| ln.contains("table=td2"))
-        .collect();
-    eprintln!("RACED td2_regs_while_parked={td2_regs:?} dump={dump:?}");
+    let sustained_after = Duration::from_millis(750);
+    let window_start = std::time::Instant::now();
+    let mut samples = 0usize;
+    let mut max_held_ms = 0u128;
+    let mut first_seen: std::collections::HashMap<u64, std::time::Instant> =
+        std::collections::HashMap::new();
+    let mut sustained: Option<String> = None;
+    loop {
+        let now = std::time::Instant::now();
+        let dump = crate::rt_watchdog::dump_holders(Duration::ZERO);
+        samples += 1;
+        for ln in dump.lines().filter(|ln| ln.contains("table=td2")) {
+            let id: Option<u64> = ln
+                .strip_prefix("guard#")
+                .and_then(|rest| rest.split_whitespace().next())
+                .and_then(|id| id.parse().ok());
+            if let Some(ms) = ln
+                .split("held_ms=")
+                .nth(1)
+                .and_then(|v| v.trim().parse::<u128>().ok())
+            {
+                max_held_ms = max_held_ms.max(ms);
+                if ms >= sustained_after.as_millis() && sustained.is_none() {
+                    sustained = Some(format!("{ln} (age {ms}ms in one sample)"));
+                }
+            }
+            if let Some(id) = id {
+                let first = *first_seen.entry(id).or_insert(now);
+                if now.duration_since(first) >= sustained_after && sustained.is_none() {
+                    sustained = Some(format!(
+                        "guard#{id} present from first sample across {:?}; last line: {ln}",
+                        now.duration_since(first)
+                    ));
+                }
+            }
+        }
+        // Prune registrations not seen recently so a reused id can
+        // never look sustained (ids are unique, but keep the map
+        // bounded by the live window).
+        first_seen.retain(|_, first| now.duration_since(*first) < sustained_after);
+        if sustained.is_some() {
+            break;
+        }
+        if now.duration_since(window_start) >= Duration::from_secs(2) {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    let loser_still_waiting = !loser.is_finished();
+    eprintln!(
+        "RACED671 samples={samples} max_td2_held_ms={max_held_ms} \
+         loser_still_waiting={loser_still_waiting} sustained={sustained:?}"
+    );
     crate::release_delete_pause_after_journal();
     let winner_res = winner.join().expect("winner panicked");
     let loser_res = loser.join().expect("loser panicked");
@@ -3013,9 +3068,19 @@ fn deferred_delete_holds_no_guard_while_seal_pub_busy_382b() {
         "td2 row B deleted, row A remains"
     );
     assert!(
-        td2_regs.is_empty(),
-        "deferred DELETE must hold no watchdog guard while seal_pub \
-         is busy (try-lock retry holding nothing); regs={td2_regs:?}"
+        samples >= 100,
+        "parked-window polling examined too few samples (N={samples})"
+    );
+    assert!(
+        loser_still_waiting,
+        "loser DELETE finished while the winner was still parked; the \
+         parked window did not cover a waiting deferred DELETE"
+    );
+    assert!(
+        sustained.is_none(),
+        "deferred DELETE held a watchdog guard while seal_pub is busy \
+         (try-lock retry must hold nothing while waiting); {sustained:?} \
+         after {samples} samples, max_td2_held_ms={max_held_ms}"
     );
 }
 

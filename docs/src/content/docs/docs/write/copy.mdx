@@ -49,7 +49,7 @@ psql -h 127.0.0.1 -U esuyo -d esuyo \
 ```
 
 Drivers use `COPY ... FROM STDIN` through their own copy functions. See the
-[client guides](/docs/connect/).
+[client guides](/tsdb/docs/connect/).
 
 ## Options
 
@@ -78,7 +78,7 @@ Constraints apply too: a `NOT NULL`, `CHECK` or unique violation rejects the
 whole load.
 
 <Aside type="tip">
-- Load tables that have a [primary key](/docs/model/keys-and-constraints/) with
+- Load tables that have a [primary key](/tsdb/docs/model/keys-and-constraints/) with
   `INSERT ... ON CONFLICT`.
 - Keep CSV data in its own file and load it with `\copy`.
 - Add a unique index if the same file could be loaded twice.
@@ -120,8 +120,8 @@ driver copy functions follow their table privileges, with no superuser needed.
 Server files are the exception: a table grant never reaches a file on the
 server, and creating a role named `pg_read_server_files` or
 `pg_write_server_files` grants nothing. See
-[Users and privileges](/docs/run/users-and-privileges/).
-Through the [gateway](/docs/run/gateway/), the same rule follows your login,
+[Users and privileges](/tsdb/docs/run/users-and-privileges/).
+Through the [gateway](/tsdb/docs/run/gateway/), the same rule follows your login,
 not the gateway's backend login.
 
 ```sql
@@ -155,7 +155,7 @@ COPY stock TO 'stock.csv' WITH (FORMAT csv, HEADER, OVERWRITE);
 ```
 
 Run a server-side `COPY ... FROM` outside a
-[transaction](/docs/write/transactions/) block. For files larger than 1 GiB,
+[transaction](/tsdb/docs/write/transactions/) block. For files larger than 1 GiB,
 raise `--copy-file-max-bytes`.
 
 Superusers share this folder with each other. Use it for files that your

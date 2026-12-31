@@ -3978,6 +3978,68 @@ mod tests {
         assert_eq!(reopened.retention_floor_cap(), 1);
     }
 
+    /// Issue #668: the #591 retention-sync throttle
+    /// (`claim_retention_sync`: at most one whole-tree sync per
+    /// `RETENTION_SYNC_INTERVAL_MS`) must be provable without
+    /// depending on host speed. The integration test
+    /// (`wal_retention_sync_is_throttled_591`) asserted an immediate
+    /// second sweep does not re-sync, but under suite load more
+    /// than the 10 s interval could pass between its two sweeps,
+    /// so a working throttle failed the test anyway. Here the
+    /// stored claim timestamp is set directly (virtual clock, the
+    /// pattern used in `auth_throttle` tests): a stamp one hour in
+    /// the future denies the claim no matter how long the test
+    /// thread is descheduled afterwards, and a stamp of 0 (far
+    /// past any interval) grants it no matter how fast the host
+    /// is. The only wall-clock dependence left is that the clock
+    /// cannot advance an hour during the assertions themselves.
+    #[test]
+    fn retention_sync_claim_throttle_virtual_clock_668() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let root = dir.path().to_path_buf();
+        let state = ReplState::new(root, ReplConfig::default()).expect("state");
+        let stamp = |ms: u64| {
+            state
+                .last_retention_sync_ms
+                .store(ms, std::sync::atomic::Ordering::Relaxed);
+        };
+        let load = || {
+            state
+                .last_retention_sync_ms
+                .load(std::sync::atomic::Ordering::Relaxed)
+        };
+        // Case 1 (throttled): a sync claimed "now" (stamped one
+        // hour ahead, i.e. still inside its interval) denies the
+        // next claim, however slow the host is between the two.
+        stamp((now_ms() as u64).saturating_add(3_600_000));
+        assert!(
+            !state.claim_retention_sync(),
+            "claim inside the throttle interval must be denied"
+        );
+        // Case 2 (granted after the interval): a stamp far in the
+        // past (0 = never claimed) grants the claim and re-stamps.
+        stamp(0);
+        let before = now_ms() as u64;
+        assert!(
+            state.claim_retention_sync(),
+            "first claim after the interval must be granted"
+        );
+        let claimed = load();
+        assert!(
+            claimed >= before.saturating_sub(1_000),
+            "granted claim must re-stamp at claim time: stamp={claimed} before={before}"
+        );
+        // Case 3 (throttle re-arms): with the stamp set to the
+        // virtual claim instant again, the next claim is denied —
+        // the grant in case 2 consumed the slot.
+        stamp((now_ms() as u64).saturating_add(3_600_000));
+        assert!(
+            !state.claim_retention_sync(),
+            "claim after a granted claim must be denied"
+        );
+        eprintln!("retention_sync_claim_throttle_virtual_clock_668 cases examined: N=3");
+    }
+
     /// #412 / #397 Step 1b: while a transaction is open
     /// (`blocked_before_seq > 0`, the open-COPY window) the persisted
     /// `applied_seq` stops at `durable(g)` but the persisted

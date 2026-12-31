@@ -194,6 +194,8 @@ pub use self::snapshot::FileSnapshotData;
 use self::snapshot::SnapshotBuildFlight;
 pub use self::snapshot::SnapshotBuilderImpl;
 use self::snapshot::SnapshotCache;
+#[cfg(test)]
+use self::snapshot::SnapshotPackagePin;
 use self::snapshot::SNAPSHOT_CHUNK_VERSION;
 use self::startup::abort_open_txs_on_leader;
 #[cfg(test)]

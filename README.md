@@ -6,9 +6,9 @@
 </p>
 
 <p align="center">
-  <a href="https://tsdb.esuyo.com">Website</a> ·
-  <a href="https://tsdb.esuyo.com/docs">Documentation</a> ·
-  <a href="https://tsdb.esuyo.com/docs/quick-start/">Quick start</a> ·
+  <a href="https://esuyo.com/tsdb/">Website</a> ·
+  <a href="https://esuyo.com/tsdb/docs">Documentation</a> ·
+  <a href="https://esuyo.com/tsdb/docs/quick-start/">Quick start</a> ·
   <a href="LICENSE">Apache 2.0</a>
 </p>
 
@@ -80,18 +80,18 @@ INSERT INTO readings VALUES
 SELECT ts, device, avg(temperature) FROM readings SAMPLE BY 1h ORDER BY ts, device;
 ```
 
-The [quick start](https://tsdb.esuyo.com/docs/quick-start/) continues from here.
+The [quick start](https://esuyo.com/tsdb/docs/quick-start/) continues from here.
 
 ## Documentation
 
 | | |
 |---|---|
-| [Connect](https://tsdb.esuyo.com/docs/connect/) | Use it from your application |
-| [Model your data](https://tsdb.esuyo.com/docs/model/tables/) | Tables, types, keys and indexes |
-| [Load data](https://tsdb.esuyo.com/docs/write/copy/) | Inserts, COPY and CSV files |
-| [Query](https://tsdb.esuyo.com/docs/query/bars/) | Time-series SQL, with examples and results |
-| [Run it](https://tsdb.esuyo.com/docs/run/configuration/) | Configuration, backups and clusters |
-| [Reference](https://tsdb.esuyo.com/docs/reference/sql-statements/) | Every statement, function and flag |
+| [Connect](https://esuyo.com/tsdb/docs/connect/) | Use it from your application |
+| [Model your data](https://esuyo.com/tsdb/docs/model/tables/) | Tables, types, keys and indexes |
+| [Load data](https://esuyo.com/tsdb/docs/write/copy/) | Inserts, COPY and CSV files |
+| [Query](https://esuyo.com/tsdb/docs/query/bars/) | Time-series SQL, with examples and results |
+| [Run it](https://esuyo.com/tsdb/docs/run/configuration/) | Configuration, backups and clusters |
+| [Reference](https://esuyo.com/tsdb/docs/reference/sql-statements/) | Every statement, function and flag |
 
 ## Contributing
 

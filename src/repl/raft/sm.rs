@@ -654,6 +654,11 @@ impl RaftStateMachine<TypeConfig> for RaftSM {
         // node is superseded; the installed snapshot is served
         // from its cache-owned `recv-*.pkg`, which the sweep never
         // touches. Reclaim now instead of at the next startup.
+        // #557: the sweep skips packages still pinned by a live
+        // handle, so a concurrent detached build's freshly
+        // published package (or one a sender is about to open)
+        // survives this empty-keeper sweep and is reclaimed by a
+        // later sweep once its handles drop.
         if let Some(root) = self.engine.root() {
             let root = root.to_path_buf();
             sweep_superseded_snapshot_packages(&root, &[]);
