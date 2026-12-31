@@ -1,0 +1,82 @@
+# Container image smoke check: builds the linux/amd64 image and runs
+# scripts/container-smoke.sh against it. Nothing is pushed anywhere
+# (no registry login, no --push) — publishing is the Release
+# workflow's job (release.yml, run by hand). This workflow runs when
+# the image inputs change — the Dockerfile, its .dockerignore, the
+# smoke script, the Cargo manifests, build.rs, the pinned toolchain,
+# the licence file or the Rust sources — and whenever run by hand.
+# Least privilege: contents: read only, no secrets.
+name: Container image
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - '.github/workflows/container.yml'
+      - 'packaging/Dockerfile'
+      - '.dockerignore'
+      - 'scripts/container-smoke.sh'
+      - 'Cargo.toml'
+      - 'Cargo.lock'
+      - 'build.rs'
+      - 'rust-toolchain.toml'
+      - 'LICENSE'
+      - 'src/**'
+  pull_request:
+    paths:
+      - '.github/workflows/container.yml'
+      - 'packaging/Dockerfile'
+      - '.dockerignore'
+      - 'scripts/container-smoke.sh'
+      - 'Cargo.toml'
+      - 'Cargo.lock'
+      - 'build.rs'
+      - 'rust-toolchain.toml'
+      - 'LICENSE'
+      - 'src/**'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: container-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  smoke:
+    name: container image smoke (linux/amd64, no push)
+    runs-on: ubuntu-22.04
+    timeout-minutes: 45
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Install a PostgreSQL client for the smoke test
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends postgresql-client
+
+      # The binaries must report the Cargo.toml version here (this is
+      # not a release build; ESUYO_RELEASE_VERSION is what the Docker
+      # build passes to build.rs, in place of the absent .git).
+      - name: Build the amd64 image (local only, nothing is pushed)
+        run: |
+          set -euo pipefail
+          version=$(awk -F'"' '/^version = / {print $2; exit}' Cargo.toml)
+          test -n "$version"
+          docker buildx build --platform linux/amd64 --load \
+            --file packaging/Dockerfile \
+            --build-arg ESUYO_RELEASE_VERSION="$version" \
+            --build-arg TARGET_CPU=x86-64 \
+            --tag "esuyo-tsdb:ci-$version" .
+
+      - name: Smoke-test the image
+        run: |
+          set -euo pipefail
+          version=$(awk -F'"' '/^version = / {print $2; exit}' Cargo.toml)
+          bash scripts/container-smoke.sh "esuyo-tsdb:ci-$version" "$version"
+
+      - name: Confirm nothing was pushed
+        run: echo "Container smoke passed; no registry login or push was performed."

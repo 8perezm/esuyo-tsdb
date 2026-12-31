@@ -37,6 +37,66 @@ esuyo tsdb runs on Linux (x86_64). These steps were written for Ubuntu 24.04.
 The server is a single program, `./target/release/esuyo-server`. The first build
 also downloads the Rust version the project uses.
 
+## Run with Docker
+
+From the next release onwards, every release also publishes a container image
+for Linux amd64 and arm64 at `ghcr.io/8perezm/esuyo-tsdb`. The commands below run
+one node with its data in a named volume (`esuyo-data`); the port is bound to
+`127.0.0.1` on your machine, so only programs on your machine can reach the
+server. Replace `choose-a-password` with your own password — the server asks
+for it at startup through the `ESUYO_PASSWORD` environment variable.
+
+On Linux and macOS:
+
+```sh
+docker run -d --name esuyo \
+  -v esuyo-data:/data \
+  -e ESUYO_PASSWORD='choose-a-password' \
+  -p 127.0.0.1:5432:5432 \
+  ghcr.io/8perezm/esuyo-tsdb:latest
+```
+
+On Windows in PowerShell:
+
+```powershell
+docker run -d --name esuyo `
+  -v esuyo-data:/data `
+  -e ESUYO_PASSWORD="choose-a-password" `
+  -p 127.0.0.1:5432:5432 `
+  ghcr.io/8perezm/esuyo-tsdb:latest
+```
+
+Connect with `psql` (install the client in the next section first if you do
+not have it):
+
+```sh
+PGPASSWORD='choose-a-password' psql -h 127.0.0.1 -p 5432 -U esuyo -d esuyo
+```
+
+```powershell
+$env:PGPASSWORD = "choose-a-password"
+psql -h 127.0.0.1 -p 5432 -U esuyo -d esuyo
+```
+
+Stop the node with `docker stop esuyo`. Removing the container with
+`docker rm esuyo` keeps your data: it stays in the `esuyo-data` volume, and
+starting the container again (with the same volume, name, password and port)
+brings your data back.
+
+To upgrade, pull the new image, stop and remove the old container, and start
+it again with the same volume — your data carries over:
+
+```sh
+docker pull ghcr.io/8perezm/esuyo-tsdb:latest  # or pin a version, e.g. :1.2.3
+docker stop esuyo
+docker rm esuyo
+docker run -d --name esuyo \
+  -v esuyo-data:/data \
+  -e ESUYO_PASSWORD='choose-a-password' \
+  -p 127.0.0.1:5432:5432 \
+  ghcr.io/8perezm/esuyo-tsdb:latest
+```
+
 ## Install a PostgreSQL client
 
 The quick start uses `psql`, the PostgreSQL command line client:
