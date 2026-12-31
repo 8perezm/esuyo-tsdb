@@ -1,5 +1,50 @@
 use super::*;
 
+/// Test-only (#689 round 2): arm a panic fired after the COPY finish
+/// body returns, inside `on_copy_done` only — the generic task-panic
+/// hook cannot be aimed at that one spawn from black-box tests
+/// because CopyData feed tasks spawn first.
+#[cfg(feature = "fault-inject")]
+static COPY_FINISH_PANIC_AFTER_ONCE: AtomicBool = AtomicBool::new(false);
+
+/// Arm a one-shot panic after the next COPY finish body (#689).
+#[cfg(feature = "fault-inject")]
+pub fn arm_copy_finish_panic_after_once() {
+    COPY_FINISH_PANIC_AFTER_ONCE.store(true, Ordering::SeqCst);
+}
+
+#[cfg(feature = "fault-inject")]
+fn copy_finish_panic_after_if_armed() {
+    if COPY_FINISH_PANIC_AFTER_ONCE.swap(false, Ordering::SeqCst) {
+        panic!("injected COPY finish panic after body (#689)");
+    }
+}
+
+#[cfg(not(feature = "fault-inject"))]
+fn copy_finish_panic_after_if_armed() {}
+
+/// Test-only (#689 round 2): arm a panic fired after the COPY FROM
+/// file load body returns (rows committed by `state.finish`), so
+/// the joined-task error arm must answer 40003.
+#[cfg(feature = "fault-inject")]
+static COPY_FROM_FILE_PANIC_AFTER_ONCE: AtomicBool = AtomicBool::new(false);
+
+/// Arm a one-shot panic after the next COPY FROM file body (#689).
+#[cfg(feature = "fault-inject")]
+pub fn arm_copy_from_file_panic_after_once() {
+    COPY_FROM_FILE_PANIC_AFTER_ONCE.store(true, Ordering::SeqCst);
+}
+
+#[cfg(feature = "fault-inject")]
+fn copy_from_file_panic_after_if_armed() {
+    if COPY_FROM_FILE_PANIC_AFTER_ONCE.swap(false, Ordering::SeqCst) {
+        panic!("injected COPY FROM file panic after body (#689)");
+    }
+}
+
+#[cfg(not(feature = "fault-inject"))]
+fn copy_from_file_panic_after_if_armed() {}
+
 /// Validate a COPY FROM spec and arm per-session copy-in state.
 /// On success the framework sends CopyInResponse and routes
 /// CopyData messages to `EsuyoCopyHandler`.
@@ -287,6 +332,7 @@ where
             state.abort_tx();
             0
         };
+        copy_from_file_panic_after_if_armed();
         (state, io_error, committed)
     })
     .await;
@@ -1241,6 +1287,7 @@ impl CopyHandler for EsuyoCopyHandler {
         let joined = spawn_engine_blocking(true, move || {
             let _zone_guard = crate::sql::tz::enter_zone(&zone_name);
             let committed = state.finish(&engine);
+            copy_finish_panic_after_if_armed();
             (state, committed)
         })
         .await;

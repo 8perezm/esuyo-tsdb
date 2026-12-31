@@ -20,9 +20,10 @@ concurrent ALTER during a large insert/pipeline, stopped followers
 are NOT reachable from a release binary and are printed NOT COVERED.
 
 Known failures (not counted as unexpected violations, listed at the
-end): #688 batchedINSERT prefix + 57014 (direct and pipeline routes),
-#688/F7 gateway whole-batch resend, #382 per-row UPDATE/DELETE...FROM
-partial apply. Everything else unexpected fails the run (exit 2).
+end): #382 per-row UPDATE/DELETE...FROM partial apply on deterministic
+data errors. The #688 shapes (batched INSERT prefix + 57014, gateway
+whole-batch resend) are fixed and are oracle violations if seen.
+Everything else unexpected fails the run (exit 2).
 
 Usage (Linux):
   ESUYO_BIN=<release dir> PYTHONPATH=~/bench/pyclient \
@@ -54,7 +55,6 @@ RETRY_SAFE, UNKNOWN, NOT_RETRY = "retry-safe", "unknown", "not-retry-safe"
 # P6 table: (code, message-needle-or-None, class). Mirrors
 # tests/write_outcomes.rs CLASSIFICATION_TABLE.
 CLASSIFICATION = [
-    ("40001", "outcome unknown", UNKNOWN),
     ("40001", None, RETRY_SAFE),
     ("40003", None, UNKNOWN),
     ("40P01", None, RETRY_SAFE),
@@ -71,9 +71,10 @@ CLASSIFICATION = [
     ("53200", None, NOT_RETRY),
     ("58030", None, NOT_RETRY),
 ]
-ABSENT_FROM_DOCS_OK = {"40003", "08007"}
+# 40003 is NOT whitelisted: the docs list it (check-first) and the
+# agreement check requires this table to carry it as UNKNOWN.
+ABSENT_FROM_DOCS_OK = {"08007", "XX000"}
 
-KNOWN_688 = []      # batched INSERT prefix + 57014 sightings
 KNOWN_382 = []      # per-row UPDATE/DELETE...FROM partial applies
 
 
@@ -610,14 +611,10 @@ class Runner:
                         ok = self.oracle.check_no_effect(obs, rows, f"{op}/{route}")
                     else:
                         ok = self.oracle.check_unchanged(obs, ocnts, rows, f"{op}/{route}")
-                    if not ok and op == "insert-pipeline":
-                        # #688 F3 shape (coalesced pipelined executes):
-                        # known failure, listed separately.
-                        KNOWN_688.append(f"P1 {op} route={route} code={code}")
-                        self.oracle.violations = [
-                            v for v in self.oracle.violations
-                            if not v.startswith("P1")]
-                        self.mark(op, route, "known-688-p1", True)
+                    # #688 is fixed: a retry-safe code after a
+                    # committed prefix is an oracle violation (the
+                    # check_no_effect above already recorded it).
+                    _ = ok
                     self.mark(op, route, fault, fault != "none")
                     try:
                         # fresh timeout budget for the retry itself
@@ -722,20 +719,20 @@ class Runner:
                         code = getattr(e, "sqlstate", None) or ""
                         msg = e.diag.message_primary if getattr(e, "diag", None) else str(e)
                         cls = classify(code, msg)
-                        fired = code == "57014"
+                        # The timeout fired whether it surfaces as
+                        # 57014 (nothing applied yet) or 40003 (a
+                        # prefix committed, #688 F3).
+                        fired = code in ("57014", "40003")
                         obs, _ = self.leader_observed(route)
                         present = sum(1 for r in row_keys(case, 1, n)
                                       if obs.get(r, 0) > 0)
                         print(f"  pipeline route={route} timeout={timeout}ms code={code} "
                               f"class={cls} present={present}/{n}", flush=True)
                         if cls == RETRY_SAFE and present > 0:
-                            KNOWN_688.append(
-                                f"pipeline route={route} timeout={timeout}ms present={present}")
-                            for r in row_keys(case, 1, n):
-                                if obs.get(r, 0) == 1:
-                                    self.oracle.alive[r] = 0
-                            self.mark("insert-pipeline", route, "known-688-p1", True)
-                            return "known-688"
+                            self.oracle.fail(
+                                f"P1 insert-pipeline route={route} timeout={timeout}ms "
+                                f"code={code} present={present}/{n} (retry-safe after prefix)")
+                            return "error"
                         if cls == UNKNOWN:
                             self.oracle.adopt_unknown_insert(obs, row_keys(case, 1, n),
                                                              False, "pipeline")
@@ -1062,15 +1059,9 @@ class Runner:
             self.oracle.fail(str(e))
             cls = UNKNOWN
         if cls == RETRY_SAFE:
-            if not self.oracle.check_no_effect(obs, rows, f"kill-{route}"):
-                KNOWN_688.append(f"kill route={route} code={code}")
-                self.oracle.violations = [v for v in self.oracle.violations
-                                          if not v.startswith("P1")]
-                self.mark("insert-multirow", route, "known-688-p1", True)
-                for r in rows:
-                    if obs.get(r, 0) == 1:
-                        self.oracle.alive[r] = 0
-                return "known-688"
+            # A failure here is a real P1 violation (#688 fixed);
+            # check_no_effect records it and the run reports FAILED.
+            self.oracle.check_no_effect(obs, rows, f"kill-{route}")
             outcome = "retry-safe"
         else:
             self.oracle.adopt_unknown_insert(obs, rows, True, f"kill-{route}")
@@ -1119,15 +1110,9 @@ class Runner:
             code = result.get("code", "")
             cls = classify(code, result.get("msg", ""))
             if cls == RETRY_SAFE:
-                if not self.oracle.check_no_effect(obs, rows, f"concurrent-alter-{route}"):
-                    KNOWN_688.append(f"concurrent-alter route={route} code={code}")
-                    self.oracle.violations = [v for v in self.oracle.violations
-                                              if not v.startswith("P1")]
-                    for r in rows:
-                        if obs.get(r, 0) == 1:
-                            self.oracle.alive[r] = 0
-                    self.mark("insert-multirow", route, "known-688-p1", True)
-                    return "known-688"
+                # Failure is a real P1 violation (#688 fixed); the
+                # check records it and the run reports FAILED.
+                self.oracle.check_no_effect(obs, rows, f"concurrent-alter-{route}")
             else:
                 self.oracle.adopt_unknown_insert(obs, rows, True, "concurrent-alter")
             outcome = "unknown" if cls == UNKNOWN else "error"
@@ -1380,9 +1365,6 @@ class Runner:
 
     def report(self):
         self.print_matrix()
-        print(f"KNOWN_688 ({len(KNOWN_688)}):", flush=True)
-        for k in KNOWN_688[:20]:
-            print(f"  {k}", flush=True)
         print(f"KNOWN_382 ({len(KNOWN_382)}):", flush=True)
         for k in KNOWN_382[:20]:
             print(f"  {k}", flush=True)

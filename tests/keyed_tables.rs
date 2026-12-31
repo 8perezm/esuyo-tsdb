@@ -597,11 +597,18 @@ fn update_from_multiple_match_leaves_prior_rows_applied_382() {
 /// cancel lands after some rows applied, the error must be
 /// OutcomeUnknown (40003 on the wire), never Cancelled (57014) —
 /// a retryable code would duplicate the applied rows on retry.
-/// Sweep: 3 deadlines × UPDATE, 2 × DELETE on fresh disk engines;
-/// every attempt must satisfy the invariant and at least one
-/// attempt must actually hit the partial-apply case (N=5).
+/// Deterministic (#689 round 2): the fault-inject per-row pause
+/// parks the statement after exactly 5 applied rows, the test
+/// cancels its token, then releases it. The original version swept
+/// 2/10/40ms deadlines and required at least one partial-apply hit
+/// in 5 attempts; on a fast or loaded host every attempt either
+/// finished or applied nothing, so the sweep itself flaked
+/// (observed in gate runs: "sweep (N=5 attempts) never hit").
+/// Pause at 5 also keeps this test's park from being stolen by
+/// the other FROM/USING tests in this binary (all ≤4 rows).
 #[test]
 fn from_clause_cancel_after_applied_rows_is_outcome_unknown_688() {
+    use esuyo_tsdb::{arm_per_row_pause_after, per_row_pause_reached, release_per_row_pause};
     fn seed(engine: &Engine, n: i64) {
         ok(engine, "CREATE TABLE t (id LONG PRIMARY KEY, v LONG)");
         ok(engine, "CREATE TABLE s (id LONG, nv LONG)");
@@ -618,56 +625,82 @@ fn from_clause_cancel_after_applied_rows_is_outcome_unknown_688() {
         ok(engine, &format!("INSERT INTO t VALUES {tv}"));
         ok(engine, &format!("INSERT INTO s VALUES {sv}"));
     }
-    let mut hits = 0usize;
-    for ms in [2u64, 10, 40] {
-        let dir = tempfile::tempdir().expect("tempdir");
-        let engine = Engine::open(dir.path()).expect("open disk engine");
-        seed(&engine, 120);
-        let token = Arc::new(CancelToken::with_timeout(Duration::from_millis(ms)));
-        let res =
-            engine.execute_with_cancel("UPDATE t SET v = s.nv FROM s WHERE s.id = t.id", token);
-        let applied = value_rows(&engine, "SELECT count(*) FROM t WHERE v = id * 100").remove(0);
-        match res {
-            Ok(_) => assert_eq!(applied, vec![l(120)], "full success applies all rows"),
-            Err(e) => {
-                if applied != vec![l(0)] {
-                    hits += 1;
-                    assert!(
-                        matches!(e, Error::OutcomeUnknown(_)),
-                        "UPDATE…FROM deadline {ms}ms with rows applied must be \
-                         OutcomeUnknown, got {e:?} (applied={applied:?})"
-                    );
-                }
+    fn paused_cancel(engine: Arc<Engine>, sql: &str, at: u64) -> Error {
+        let token = Arc::new(CancelToken::new());
+        let thread_token = Arc::clone(&token);
+        let sql_owned = sql.to_string();
+        arm_per_row_pause_after(at);
+        let handle =
+            std::thread::spawn(move || engine.execute_with_cancel(&sql_owned, thread_token));
+        let deadline = std::time::Instant::now() + Duration::from_secs(15);
+        while !per_row_pause_reached() {
+            if std::time::Instant::now() >= deadline {
+                release_per_row_pause();
+                let _ = handle.join();
+                panic!("per-row pause at {at} never reached for: {sql}");
             }
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        token.cancel();
+        std::thread::sleep(Duration::from_millis(20));
+        release_per_row_pause();
+        match handle.join().expect("statement thread panicked") {
+            Err(e) => e,
+            Ok(r) => panic!("paused-cancelled statement must fail, got {r:?}"),
         }
     }
-    for ms in [2u64, 10] {
-        let dir = tempfile::tempdir().expect("tempdir");
-        let engine = Engine::open(dir.path()).expect("open disk engine");
-        seed(&engine, 120);
-        let token = Arc::new(CancelToken::with_timeout(Duration::from_millis(ms)));
-        let res = engine.execute_with_cancel("DELETE FROM t USING s WHERE s.id = t.id", token);
-        let remaining = value_rows(&engine, "SELECT count(*) FROM t").remove(0);
-        match res {
-            Ok(_) => assert_eq!(remaining, vec![l(0)]),
-            Err(e) => {
-                if remaining != vec![l(120)] {
-                    hits += 1;
-                    assert!(
-                        matches!(e, Error::OutcomeUnknown(_)),
-                        "DELETE…USING deadline {ms}ms with rows applied must be \
-                         OutcomeUnknown, got {e:?} (remaining={remaining:?})"
-                    );
-                }
-            }
-        }
-    }
-    assert!(
-        hits >= 1,
-        "sweep (N=5 attempts) never hit a partial-apply cancellation"
-    );
-}
 
+    // UPDATE … FROM: cancel after exactly 5 applied rows.
+    let dir = tempfile::tempdir().expect("tempdir");
+    let engine = Arc::new(Engine::open(dir.path()).expect("open disk engine"));
+    seed(&engine, 10);
+    let err = paused_cancel(
+        Arc::clone(&engine),
+        "UPDATE t SET v = s.nv FROM s WHERE s.id = t.id",
+        5,
+    );
+    assert!(
+        matches!(err, Error::OutcomeUnknown(_)),
+        "UPDATE…FROM cancelled after applied rows must be OutcomeUnknown, got {err:?}"
+    );
+    let applied = value_rows(&engine, "SELECT count(*) FROM t WHERE v = id * 100").remove(0);
+    assert_eq!(
+        applied,
+        vec![l(5)],
+        "exactly the 5 pre-cancel rows may be applied"
+    );
+
+    // DELETE … USING: cancel after exactly 5 deletions.
+    let dir = tempfile::tempdir().expect("tempdir");
+    let engine = Arc::new(Engine::open(dir.path()).expect("open disk engine"));
+    seed(&engine, 10);
+    let err = paused_cancel(
+        Arc::clone(&engine),
+        "DELETE FROM t USING s WHERE s.id = t.id",
+        5,
+    );
+    assert!(
+        matches!(err, Error::OutcomeUnknown(_)),
+        "DELETE…USING cancelled after applied rows must be OutcomeUnknown, got {err:?}"
+    );
+    let remaining = value_rows(&engine, "SELECT count(*) FROM t").remove(0);
+    assert_eq!(
+        remaining,
+        vec![l(5)],
+        "exactly the 5 pre-cancel deletions may stand"
+    );
+
+    // Uncancelled statements still complete in full.
+    let dir = tempfile::tempdir().expect("tempdir");
+    let engine = Engine::open(dir.path()).expect("open disk engine");
+    seed(&engine, 10);
+    ok(&engine, "UPDATE t SET v = s.nv FROM s WHERE s.id = t.id");
+    let applied = value_rows(&engine, "SELECT count(*) FROM t WHERE v = id * 100").remove(0);
+    assert_eq!(applied, vec![l(10)], "full UPDATE…FROM applies all rows");
+    ok(&engine, "DELETE FROM t USING s WHERE s.id = t.id");
+    let remaining = value_rows(&engine, "SELECT count(*) FROM t").remove(0);
+    assert_eq!(remaining, vec![l(0)], "full DELETE…USING deletes all rows");
+}
 #[test]
 fn delete_using_matches() {
     both_backends(|engine| {

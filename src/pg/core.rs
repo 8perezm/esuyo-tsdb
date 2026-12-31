@@ -1122,6 +1122,29 @@ fn panic_after_if_armed() {
 #[cfg(not(feature = "fault-inject"))]
 fn panic_after_if_armed() {}
 
+/// Test-only (#689 round 2): arm a panic fired after the implicit
+/// COMMIT publish body returns, inside `implicit_tx_commit` only —
+/// the generic task-panic hook cannot be aimed at that one spawn
+/// from black-box tests because segment pieces spawn first.
+#[cfg(feature = "fault-inject")]
+static IMPLICIT_COMMIT_PANIC_AFTER_ONCE: AtomicBool = AtomicBool::new(false);
+
+/// Arm a one-shot panic after the next implicit COMMIT publish (#689).
+#[cfg(feature = "fault-inject")]
+pub fn arm_implicit_commit_panic_after_once() {
+    IMPLICIT_COMMIT_PANIC_AFTER_ONCE.store(true, Ordering::SeqCst);
+}
+
+#[cfg(feature = "fault-inject")]
+fn implicit_commit_panic_after_if_armed() {
+    if IMPLICIT_COMMIT_PANIC_AFTER_ONCE.swap(false, Ordering::SeqCst) {
+        panic!("injected implicit COMMIT panic after publish (#689)");
+    }
+}
+
+#[cfg(not(feature = "fault-inject"))]
+fn implicit_commit_panic_after_if_armed() {}
+
 pub(super) fn spawn_engine_blocking<F, T>(write: bool, f: F) -> tokio::task::JoinHandle<T>
 where
     F: FnOnce() -> T + Send + 'static,
@@ -1688,7 +1711,9 @@ where
     let tok = arming.token.clone();
     let engine = inner.engine.clone();
     let outcome = spawn_engine_blocking(true, move || {
-        engine.explicit_tx_commit(sid, Some(tok.as_ref()))
+        let r = engine.explicit_tx_commit(sid, Some(tok.as_ref()));
+        implicit_commit_panic_after_if_armed();
+        r
     })
     .await;
     arming.abort();

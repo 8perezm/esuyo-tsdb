@@ -1809,6 +1809,7 @@ fn execute_insert_on_conflict(
                         )?;
                         let (affected, rows) = rows_affected_and_rows(result)?;
                         updated_count += affected;
+                        on_conflict_pause_checkpoint(updated_count);
                         Ok(rows)
                     })();
                     // Plain reacquire: see the batch-path comment

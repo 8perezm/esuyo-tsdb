@@ -28,13 +28,15 @@
 //! Matrix cells print `MATRIX op=... route=... fault=... fired=...`.
 //! A case whose fault never fired panics with `NOT COVERED` instead of
 //! passing. Cells this tier does not reach (kill -9 mid-statement,
-//! leader change, gateway backend loss mid-batch, COPY from file) are
-//! the long tier's (`scripts/write_outcomes.py`); they are listed as
-//! NOT COVERED in the #689 report, not silently skipped here.
+//! leader change, gateway backend loss mid-batch) are the long tier's
+//! (`scripts/write_outcomes.py`); they are listed as NOT COVERED in
+//! the #689 report, not silently skipped here.
 //!
-//! Known failures on main (pre-#688) are `#[ignore]`d with their issue:
-//! the batched-INSERT prefix + `57014` case (#688) and the per-row
-//! UPDATE/DELETE ... FROM `40001` contract (#382/#688 review F5).
+//! Round 2 (#688 merged): the former `#[ignore]`d sweep cases are now
+//! deterministic fault-point cases (insert-many pause + a real
+//! CancelRequest packet; per-row pause + a cancel token) and run in
+//! the quick tier. Timeout sweeps that remain print their fired
+//! counts instead of relying on luck.
 
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -56,22 +58,15 @@ enum RetryClass {
 struct ClassEntry {
     code: &'static str,
     /// Required substring of the error message (disambiguates codes
-    /// the docs list twice, e.g. `40001` schema-changed vs
-    /// outcome-unknown, and `XX000` ack-timeout vs internal error).
+    /// the docs list twice, e.g. `XX000` ack-timeout vs internal error).
     msg_contains: Option<&'static str>,
     class: RetryClass,
 }
 
-/// The single classification table. `40003` is the outcome-unknown
-/// code #688 introduces; it is classified here now so the tester is
-/// correct on both sides of that merge (the docs row arrives with
-/// #688 — see `ABSENT_FROM_DOCS_OK`).
+/// The single classification table. Since #688, `40001` means only
+/// schema-changed (retry-safe, nothing applied) and `40003` is the
+/// outcome-unknown code (never blind-retry).
 const CLASSIFICATION_TABLE: &[ClassEntry] = &[
-    ClassEntry {
-        code: "40001",
-        msg_contains: Some("outcome unknown"),
-        class: RetryClass::Unknown,
-    },
     ClassEntry {
         code: "40001",
         msg_contains: None,
@@ -150,10 +145,14 @@ const CLASSIFICATION_TABLE: &[ClassEntry] = &[
 ];
 
 /// Codes in the table that may legitimately be absent from the docs
-/// retry table on this tree: `40003` (its docs row lands with #688)
-/// and `08007` (connection-loss class; the docs list `08006`).
+/// retry table: `08007` (connection-loss class; the docs list
+/// `08006`) and `XX000` (the docs dropped its ack-mode row when
+/// #688 made ack timeouts report 40003; generic XX000 stays
+/// classified Unknown here, conservatively). `40003` is NOT in this
+/// list: the docs list it, and the agreement check requires the
+/// table to carry it with the docs' class.
 /// The agreement check still requires every *docs* row to match.
-const ABSENT_FROM_DOCS_OK: &[&str] = &["40003", "08007"];
+const ABSENT_FROM_DOCS_OK: &[&str] = &["08007", "XX000"];
 
 /// Classify a wire error. Message-specific entries win over the
 /// generic entry for the code. The docs' "most `22`, `23` and `42`
@@ -289,13 +288,10 @@ fn check_docs_agreement(docs: &str) -> Result<usize, String> {
                 row.code, row.why, row.class, entry.class
             ));
         }
-        // A qualified docs row (outcome-unknown 40001) must not be
-        // satisfied by the generic entry: its class differs.
-        if row.code == "40001"
-            && row.why.contains("outcome unknown")
-            && entry.class != RetryClass::Unknown
-        {
-            return Err("P6: docs outcome-unknown 40001 row matched a non-Unknown entry".into());
+        // The outcome-unknown docs row is 40003 since #688; it must
+        // not be satisfied by a non-Unknown entry.
+        if row.code == "40003" && entry.class != RetryClass::Unknown {
+            return Err("P6: docs outcome-unknown 40003 row matched a non-Unknown entry".into());
         }
     }
     // Reverse direction (codes on this tree): every table code that
@@ -336,11 +332,6 @@ fn classification_negative_controls() {
     );
     n += 1;
     assert!(classify_wire("57014", "canceling statement").is_ok_and(|c| c == RetryClass::RetrySafe));
-    n += 1;
-    assert!(
-        classify_wire("40001", "outcome unknown: write may have committed")
-            .is_ok_and(|c| c == RetryClass::Unknown)
-    );
     n += 1;
     assert!(classify_wire("40001", "schema changed").is_ok_and(|c| c == RetryClass::RetrySafe));
     n += 1;
@@ -626,7 +617,7 @@ fn classify_engine_error(e: &esuyo_tsdb::Error) -> Result<(&'static str, RetryCl
     use esuyo_tsdb::Error as E;
     let (code, msg): (&str, String) = match e {
         E::Cancelled(_) => ("57014", e.to_string()),
-        E::OutcomeUnknown(m) => ("40001", format!("outcome unknown: {m}")),
+        E::OutcomeUnknown(m) => ("40003", format!("outcome unknown: {m}")),
         E::SchemaChanged(m) => ("40001", format!("schema changed: {m}")),
         E::ReadOnlyReplica(_) | E::NotLeader(_) => ("25006", e.to_string()),
         E::DeadlockDetected(_) => ("40P01", e.to_string()),
@@ -845,7 +836,7 @@ fn wal_fsync_enospc_outcome_unknown_p3_atomic_restart() {
             "insert-multirow",
             "cluster-leader",
             "wal-fsync-fault",
-            code == "40001" && class == RetryClass::Unknown,
+            code == "40003" && class == RetryClass::Unknown,
         );
         check_at_most_once(&observed(&engine, 5, 1), &attempted, true)
             .expect("P3 violated in poisoned process");
@@ -999,6 +990,222 @@ fn alter_fault_pre_flip_p1_then_retry() {
             "retried ALTER must fill default"
         );
     }
+}
+
+/// Run `sql` on a spawned thread with `pause_at` armed on the
+/// per-row pause hook (#689 round 2): wait until the statement parks
+/// with exactly `pause_at` applied, cancel its token, then release
+/// it. Returns the statement error (the cancel must produce one).
+#[cfg(all(feature = "server", feature = "fault-inject"))]
+fn run_paused_cancel(
+    engine: std::sync::Arc<esuyo_tsdb::Engine>,
+    sql: &str,
+    pause_at: u64,
+    arm: fn(u64),
+    reached: fn() -> bool,
+    release: fn(),
+) -> esuyo_tsdb::Error {
+    use esuyo_tsdb::CancelToken;
+    let token = std::sync::Arc::new(CancelToken::new());
+    let thread_token = std::sync::Arc::clone(&token);
+    let sql_owned = sql.to_string();
+    arm(pause_at);
+    let handle = std::thread::spawn(move || engine.execute_with_cancel(&sql_owned, thread_token));
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+    while !reached() {
+        if std::time::Instant::now() >= deadline {
+            release();
+            let _ = handle.join();
+            panic!("per-row pause at {pause_at} never reached for: {sql}");
+        }
+        std::thread::sleep(std::time::Duration::from_millis(2));
+    }
+    token.cancel();
+    std::thread::sleep(std::time::Duration::from_millis(20));
+    release();
+    match handle.join().expect("statement thread panicked") {
+        Err(e) => e,
+        Ok(r) => panic!("paused-cancelled statement must fail, got {r:?}"),
+    }
+}
+
+#[cfg(all(feature = "server", feature = "fault-inject"))]
+fn count_long(engine: &esuyo_tsdb::Engine, sql: &str) -> i64 {
+    let rows = engine_rows(engine, sql);
+    match rows.first().and_then(|r| r.first()) {
+        Some(esuyo_tsdb::Value::Long(n)) => *n,
+        other => panic!("count query {sql:?} bad shape: {other:?}"),
+    }
+}
+
+/// #688 F5 deterministic: UPDATE … FROM commits per row; a cancel
+/// after 3 applied rows must surface 40003 (unknown), never the
+/// retry-safe 57014, and exactly those 3 rows keep cnt=1.
+#[cfg(all(feature = "server", feature = "fault-inject"))]
+#[test]
+fn update_from_cancel_after_applied_is_40003() {
+    use esuyo_tsdb::Engine;
+    let _g = fault_lock();
+    let dir = tempfile::tempdir().expect("tempdir");
+    let engine = std::sync::Arc::new(Engine::open(dir.path()).expect("open"));
+    engine
+        .execute("CREATE TABLE t40 (id LONG PRIMARY KEY, v LONG)")
+        .expect("create t");
+    engine
+        .execute("CREATE TABLE s40 (id LONG, nv LONG)")
+        .expect("create s");
+    let tv: Vec<String> = (1..=10).map(|i| format!("({i},0)")).collect();
+    let sv: Vec<String> = (1..=10).map(|i| format!("({i},{})", i * 100)).collect();
+    engine
+        .execute(&format!("INSERT INTO t40 VALUES {}", tv.join(", ")))
+        .expect("seed t");
+    engine
+        .execute(&format!("INSERT INTO s40 VALUES {}", sv.join(", ")))
+        .expect("seed s");
+    let err = run_paused_cancel(
+        std::sync::Arc::clone(&engine),
+        "UPDATE t40 SET v = s40.nv FROM s40 WHERE s40.id = t40.id",
+        3,
+        esuyo_tsdb::arm_per_row_pause_after,
+        esuyo_tsdb::per_row_pause_reached,
+        esuyo_tsdb::release_per_row_pause,
+    );
+    let (code, class) = classify_engine_error(&err).expect("classify UPDATE FROM cancel");
+    let applied = count_long(&engine, "SELECT count(*) FROM t40 WHERE v = id * 100");
+    eprintln!("UPDATE_FROM_CANCEL code={code} class={class:?} applied={applied} err={err:?}");
+    require_fired(
+        "update-from",
+        "single",
+        "per-row-pause-cancel-after-3",
+        applied == 3 && code == "40003" && class == RetryClass::Unknown,
+    );
+    assert_eq!(applied, 3, "exactly the 3 pre-cancel rows may be applied");
+}
+
+/// #688 F5 deterministic: DELETE … USING, same shape — cancel after
+/// 3 deleted rows is 40003, and exactly 7 rows remain.
+#[cfg(all(feature = "server", feature = "fault-inject"))]
+#[test]
+fn delete_using_cancel_after_applied_is_40003() {
+    use esuyo_tsdb::Engine;
+    let _g = fault_lock();
+    let dir = tempfile::tempdir().expect("tempdir");
+    let engine = std::sync::Arc::new(Engine::open(dir.path()).expect("open"));
+    engine
+        .execute("CREATE TABLE t41 (id LONG PRIMARY KEY, v LONG)")
+        .expect("create t");
+    engine
+        .execute("CREATE TABLE s41 (id LONG)")
+        .expect("create s");
+    let tv: Vec<String> = (1..=10).map(|i| format!("({i},0)")).collect();
+    let sv: Vec<String> = (1..=10).map(|i| format!("({i})")).collect();
+    engine
+        .execute(&format!("INSERT INTO t41 VALUES {}", tv.join(", ")))
+        .expect("seed t");
+    engine
+        .execute(&format!("INSERT INTO s41 VALUES {}", sv.join(", ")))
+        .expect("seed s");
+    let err = run_paused_cancel(
+        std::sync::Arc::clone(&engine),
+        "DELETE FROM t41 USING s41 WHERE s41.id = t41.id",
+        3,
+        esuyo_tsdb::arm_per_row_pause_after,
+        esuyo_tsdb::per_row_pause_reached,
+        esuyo_tsdb::release_per_row_pause,
+    );
+    let (code, class) = classify_engine_error(&err).expect("classify DELETE USING cancel");
+    let remaining = count_long(&engine, "SELECT count(*) FROM t41");
+    eprintln!("DELETE_USING_CANCEL code={code} class={class:?} remaining={remaining} err={err:?}");
+    require_fired(
+        "delete-using",
+        "single",
+        "per-row-pause-cancel-after-3",
+        remaining == 7 && code == "40003" && class == RetryClass::Unknown,
+    );
+    assert_eq!(remaining, 7, "exactly the 3 pre-cancel deletions may stand");
+}
+
+/// #688 F5 deterministic (same shape): standalone ON CONFLICT DO
+/// UPDATE applies per row; cancel after 3 conflict updates is
+/// 40003, with exactly those 3 rows updated. (10 rows stays under
+/// the coalesced-batch threshold, so the per-row path runs.)
+#[cfg(all(feature = "server", feature = "fault-inject"))]
+#[test]
+fn on_conflict_do_update_cancel_after_applied_is_40003() {
+    use esuyo_tsdb::Engine;
+    let _g = fault_lock();
+    let dir = tempfile::tempdir().expect("tempdir");
+    let engine = std::sync::Arc::new(Engine::open(dir.path()).expect("open"));
+    engine
+        .execute("CREATE TABLE t42 (id LONG PRIMARY KEY, v LONG)")
+        .expect("create t");
+    let seed: Vec<String> = (1..=10).map(|i| format!("({i},0)")).collect();
+    engine
+        .execute(&format!("INSERT INTO t42 VALUES {}", seed.join(", ")))
+        .expect("seed");
+    let vals: Vec<String> = (1..=10).map(|i| format!("({i},100)")).collect();
+    let sql = format!(
+        "INSERT INTO t42 VALUES {} ON CONFLICT (id) DO UPDATE SET v = EXCLUDED.v",
+        vals.join(", ")
+    );
+    let err = run_paused_cancel(
+        std::sync::Arc::clone(&engine),
+        &sql,
+        3,
+        esuyo_tsdb::arm_on_conflict_pause_after,
+        esuyo_tsdb::on_conflict_pause_reached,
+        esuyo_tsdb::release_on_conflict_pause,
+    );
+    let (code, class) = classify_engine_error(&err).expect("classify ON CONFLICT cancel");
+    let updated = count_long(&engine, "SELECT count(*) FROM t42 WHERE v = 100");
+    eprintln!("ON_CONFLICT_CANCEL code={code} class={class:?} updated={updated} err={err:?}");
+    require_fired(
+        "insert-on-conflict-do-update",
+        "single",
+        "per-row-pause-cancel-after-3",
+        updated == 3 && code == "40003" && class == RetryClass::Unknown,
+    );
+    assert_eq!(updated, 3, "exactly the 3 pre-cancel updates may stand");
+}
+
+/// #688 F5 deterministic (same shape): multi-table TRUNCATE applies
+/// per table; cancel before the second table is 40003, the first
+/// table stays truncated and the rest are intact.
+#[cfg(all(feature = "server", feature = "fault-inject"))]
+#[test]
+fn truncate_multi_cancel_after_first_table_is_40003() {
+    use esuyo_tsdb::Engine;
+    let _g = fault_lock();
+    let dir = tempfile::tempdir().expect("tempdir");
+    let engine = std::sync::Arc::new(Engine::open(dir.path()).expect("open"));
+    for t in ["t43a", "t43b", "t43c"] {
+        engine
+            .execute(&format!("CREATE TABLE {t} (id LONG)"))
+            .expect("create");
+        engine
+            .execute(&format!("INSERT INTO {t} VALUES (1), (2), (3)"))
+            .expect("seed");
+    }
+    // Pause at done==1: first table truncated, parked before second.
+    let err = run_paused_cancel(
+        std::sync::Arc::clone(&engine),
+        "TRUNCATE TABLE t43a, t43b, t43c",
+        1,
+        esuyo_tsdb::arm_per_row_pause_after,
+        esuyo_tsdb::per_row_pause_reached,
+        esuyo_tsdb::release_per_row_pause,
+    );
+    let (code, class) = classify_engine_error(&err).expect("classify TRUNCATE cancel");
+    let a = count_long(&engine, "SELECT count(*) FROM t43a");
+    let b = count_long(&engine, "SELECT count(*) FROM t43b");
+    let c = count_long(&engine, "SELECT count(*) FROM t43c");
+    eprintln!("TRUNCATE_CANCEL code={code} class={class:?} a={a} b={b} c={c} err={err:?}");
+    require_fired(
+        "truncate-multi",
+        "single",
+        "per-row-pause-cancel-after-first-table",
+        a == 0 && b == 3 && c == 3 && code == "40003" && class == RetryClass::Unknown,
+    );
 }
 
 // ---------------------------------------------------------------------
@@ -1259,6 +1466,270 @@ mod wire {
         server.shutdown().await;
         let _ = Duration::from_millis(1);
     }
+
+    /// #688 F2 deterministic: a panic after the COPY finish body
+    /// (rows already committed by `finish`) must surface 40003 on
+    /// COPY DONE — never a retry-safe code inviting a re-copy.
+    #[cfg(feature = "fault-inject")]
+    #[tokio::test]
+    #[allow(clippy::await_holding_lock)]
+    async fn copy_finish_panic_is_40003_p3() {
+        let _g = fault_lock();
+        let dir = tempfile::tempdir().expect("tempdir");
+        let (addr, server, engine) = start_wo_server(dir.path()).await;
+        let client = connect(addr).await;
+        let payload: &[u8] = b"2026-12-11 10:00:00\tS1\t18\t1\t0\t0\n2026-12-11 10:00:01\tS2\t18\t1\t1\t0\n2026-12-11 10:00:02\tS3\t18\t1\t2\t0\n";
+        esuyo_tsdb::pg::arm_copy_finish_panic_after_once();
+        let err = copy_in_wo(&client, payload)
+            .await
+            .expect_err("panicked COPY finish must surface an error");
+        let (code, msg) = (err_code(&err), err_msg(&err));
+        let class = classify_wire(&code, &msg).expect("COPY finish panic code must be classified");
+        eprintln!("COPY_FINISH_PANIC code={code} class={class:?} msg={msg}");
+        require_fired(
+            "copy-stdin",
+            "single",
+            "copy-finish-panic-after",
+            code == "40003" && class == RetryClass::Unknown,
+        );
+        check_at_most_once(&observed(&engine, 18, 1), &wo_keys(18, 1, 0..3), false)
+            .expect("P3: panicked COPY finish applied a row more than once");
+        drop(client);
+        server.shutdown().await;
+    }
+
+    /// #688 F1 deterministic: a panic after the implicit COMMIT
+    /// publish body must surface 40003 (the publish may have
+    /// landed), never a retry-safe code. The query is a
+    /// multi-statement simple Query on purpose: only a multi-piece
+    /// implicit segment reaches `implicit_tx_commit` at end of
+    /// string (query.rs guards it with `multi`); a single-statement
+    /// query never spawns that publish task.
+    #[cfg(feature = "fault-inject")]
+    #[tokio::test]
+    #[allow(clippy::await_holding_lock)]
+    async fn implicit_commit_panic_is_40003_p3() {
+        let _g = fault_lock();
+        let dir = tempfile::tempdir().expect("tempdir");
+        let (addr, server, engine) = start_wo_server(dir.path()).await;
+        let client = connect(addr).await;
+        esuyo_tsdb::pg::arm_implicit_commit_panic_after_once();
+        let sql = format!("{}; {}", wo_insert_sql(19, 1, 2), wo_insert_sql(19, 2, 1));
+        let err = client
+            .simple_query(&sql)
+            .await
+            .expect_err("panicked implicit COMMIT must surface an error");
+        let (code, msg) = (err_code(&err), err_msg(&err));
+        let class =
+            classify_wire(&code, &msg).expect("implicit COMMIT panic code must be classified");
+        eprintln!("IMPLICIT_COMMIT_PANIC code={code} class={class:?} msg={msg}");
+        require_fired(
+            "insert-multirow",
+            "single",
+            "implicit-commit-panic-after",
+            code == "40003" && class == RetryClass::Unknown,
+        );
+        check_at_most_once(&observed(&engine, 19, 1), &wo_keys(19, 1, 0..2), true)
+            .expect("P3: panicked implicit COMMIT half-applied or duplicated");
+        check_at_most_once(&observed(&engine, 19, 2), &wo_keys(19, 2, 0..1), true)
+            .expect("P3: second statement of panicked implicit segment half-applied");
+        drop(client);
+        server.shutdown().await;
+    }
+
+    /// COPY FROM file (#688 F2 shape): acked load lands exactly
+    /// once; a data error applies nothing (atomic); a panic after
+    /// the load body surfaces 40003 with at-most-once effect.
+    #[cfg(feature = "fault-inject")]
+    #[tokio::test]
+    #[allow(clippy::await_holding_lock)]
+    async fn copy_from_file_acked_error_atomic_and_panic_40003() {
+        let _g = fault_lock();
+        let dir = tempfile::tempdir().expect("data tempdir");
+        let copy_dir = tempfile::tempdir().expect("copy tempdir");
+        let engine = Arc::new(Engine::open(dir.path()).expect("open engine"));
+        engine.execute(WO_DDL).expect("create wo");
+        let cfg = PgConfig {
+            listen: "127.0.0.1:0".parse().expect("listen"),
+            auth: AuthMode::Trust,
+            copy_dir: Some(copy_dir.path().to_path_buf()),
+            copy_file_max_bytes: 1 << 20,
+            ..Default::default()
+        };
+        let server = start(engine.clone(), cfg).await.expect("start pg");
+        let addr = server.local_addr();
+        let client = connect(addr).await;
+        let lit = |name: &str| {
+            format!(
+                "'{}'",
+                copy_dir
+                    .path()
+                    .join(name)
+                    .to_string_lossy()
+                    .replace('\'', "''")
+            )
+        };
+
+        // Acked: exactly once.
+        std::fs::write(
+            copy_dir.path().join("wo20.txt"),
+            b"2026-12-11 10:00:00\tS1\t20\t1\t0\t0\n2026-12-11 10:00:01\tS2\t20\t1\t1\t0\n2026-12-11 10:00:02\tS3\t20\t1\t2\t0\n",
+        )
+        .expect("write good file");
+        client
+            .simple_query(&format!("COPY wo FROM {}", lit("wo20.txt")))
+            .await
+            .expect("COPY FROM file acked");
+        check_exactly_once(&observed(&engine, 20, 1), &wo_keys(20, 1, 0..3))
+            .expect("acked COPY FROM file must land exactly once");
+        matrix("copy-from-file", "single", "none", true);
+
+        // Data error: atomic, nothing applied, not-retry-safe class.
+        std::fs::write(
+            copy_dir.path().join("wo21.txt"),
+            b"2026-12-11 10:00:00\tS1\t21\t1\t0\t0\n2026-12-11 10:00:01\tS2\t21\t1\t1\tnotlong\n",
+        )
+        .expect("write bad file");
+        let err = client
+            .simple_query(&format!("COPY wo FROM {}", lit("wo21.txt")))
+            .await
+            .expect_err("COPY FROM file with bad row must fail");
+        let (code, msg) = (err_code(&err), err_msg(&err));
+        let class = classify_wire(&code, &msg).expect("COPY FROM file error must be classified");
+        eprintln!("COPY_FROM_FILE_ERROR code={code} class={class:?} msg={msg}");
+        check_no_effect(&observed(&engine, 21, 1), 21, 1)
+            .expect("errored COPY FROM file must apply nothing (atomic)");
+        require_fired(
+            "copy-from-file",
+            "single",
+            "data-error-atomic",
+            class == RetryClass::NotRetrySafe,
+        );
+
+        // Panic after the load body: 40003, at most once.
+        std::fs::write(
+            copy_dir.path().join("wo22.txt"),
+            b"2026-12-11 10:00:00\tS1\t22\t1\t0\t0\n2026-12-11 10:00:01\tS2\t22\t1\t1\t0\n",
+        )
+        .expect("write panic file");
+        esuyo_tsdb::pg::arm_copy_from_file_panic_after_once();
+        let err = client
+            .simple_query(&format!("COPY wo FROM {}", lit("wo22.txt")))
+            .await
+            .expect_err("panicked COPY FROM file must surface an error");
+        let (code, msg) = (err_code(&err), err_msg(&err));
+        let class =
+            classify_wire(&code, &msg).expect("COPY FROM file panic code must be classified");
+        eprintln!("COPY_FROM_FILE_PANIC code={code} class={class:?} msg={msg}");
+        require_fired(
+            "copy-from-file",
+            "single",
+            "copy-from-file-panic-after",
+            code == "40003" && class == RetryClass::Unknown,
+        );
+        check_at_most_once(&observed(&engine, 22, 1), &wo_keys(22, 1, 0..2), false)
+            .expect("P3: panicked COPY FROM file applied a row more than once");
+
+        drop(client);
+        server.shutdown().await;
+    }
+
+    /// Extended-protocol transaction accounting (#688 shapes on the
+    /// extended route): BEGIN/INSERT/COMMIT all extended ack rows
+    /// exactly once; extended ROLLBACK leaves nothing; an extended
+    /// COMMIT whose publish task panics surfaces 40003, at most once.
+    #[cfg(feature = "fault-inject")]
+    #[tokio::test]
+    #[allow(clippy::await_holding_lock)]
+    async fn extended_tx_commit_rollback_and_commit_panic() {
+        let _g = fault_lock();
+        let dir = tempfile::tempdir().expect("tempdir");
+        let (addr, server, engine) = start_wo_server(dir.path()).await;
+        let client = connect(addr).await;
+        async fn run_insert(
+            client: &Client,
+            case: i64,
+            row: i64,
+        ) -> Result<u64, tokio_postgres::Error> {
+            let sql = "INSERT INTO wo VALUES (CAST($1::text AS timestamp), $2, CAST($3::text AS int8), CAST($4::text AS int8), CAST($5::text AS int8), CAST($6::text AS int8))";
+            let ts = "2026-12-11 10:00:00".to_string();
+            let sym = "SX".to_string();
+            let c = case.to_string();
+            let st = "1".to_string();
+            let r = row.to_string();
+            let cnt = "0".to_string();
+            client.execute(sql, &[&ts, &sym, &c, &st, &r, &cnt]).await
+        }
+
+        // Extended BEGIN/INSERT/COMMIT: acked exactly once.
+        client.execute("BEGIN", &[]).await.expect("extended BEGIN");
+        for r in 0..2 {
+            run_insert(&client, 23, r)
+                .await
+                .expect("extended INSERT in tx");
+        }
+        client
+            .execute("COMMIT", &[])
+            .await
+            .expect("extended COMMIT");
+        check_exactly_once(&observed(&engine, 23, 1), &wo_keys(23, 1, 0..2))
+            .expect("extended COMMIT rows must exist exactly once");
+        matrix("insert-explicit-tx-commit", "single-extended", "none", true);
+
+        // Extended BEGIN/INSERT/ROLLBACK: nothing.
+        client
+            .execute("BEGIN", &[])
+            .await
+            .expect("extended BEGIN 2");
+        for r in 0..2 {
+            run_insert(&client, 24, r)
+                .await
+                .expect("extended INSERT in tx 2");
+        }
+        client
+            .execute("ROLLBACK", &[])
+            .await
+            .expect("extended ROLLBACK");
+        check_no_effect(&observed(&engine, 24, 1), 24, 1)
+            .expect("extended ROLLBACK must leave nothing");
+        matrix(
+            "insert-explicit-tx-rollback",
+            "single-extended",
+            "none",
+            true,
+        );
+
+        // Extended COMMIT panic after publish: 40003, at most once.
+        client
+            .execute("BEGIN", &[])
+            .await
+            .expect("extended BEGIN 3");
+        for r in 0..2 {
+            run_insert(&client, 25, r)
+                .await
+                .expect("extended INSERT in tx 3");
+        }
+        esuyo_tsdb::pg::set_engine_task_panic_after_once();
+        let err = client
+            .execute("COMMIT", &[])
+            .await
+            .expect_err("panicked extended COMMIT must surface an error");
+        let (code, msg) = (err_code(&err), err_msg(&err));
+        let class =
+            classify_wire(&code, &msg).expect("extended COMMIT panic code must be classified");
+        eprintln!("EXTENDED_COMMIT_PANIC code={code} class={class:?} msg={msg}");
+        require_fired(
+            "explicit-tx-commit",
+            "single-extended",
+            "engine-task-panic-after",
+            code == "40003" && class == RetryClass::Unknown,
+        );
+        check_at_most_once(&observed(&engine, 25, 1), &wo_keys(25, 1, 0..2), true)
+            .expect("P3: panicked extended COMMIT half-applied or duplicated");
+
+        drop(client);
+        server.shutdown().await;
+    }
 }
 
 // ---------------------------------------------------------------------
@@ -1379,6 +1850,12 @@ mod pipeline {
     }
 
     async fn raw_connect(addr: SocketAddr) -> TcpStream {
+        raw_connect_with_key(addr).await.0
+    }
+
+    /// Connect and also return the BackendKeyData (pid, secret) from
+    /// the startup batch, for a real CancelRequest packet.
+    async fn raw_connect_with_key(addr: SocketAddr) -> (TcpStream, i32, i32) {
         let mut stream = TcpStream::connect(addr).await.expect("raw connect");
         stream
             .write_all(&startup_packet("esuyo", "esuyo"))
@@ -1386,15 +1863,29 @@ mod pipeline {
             .expect("write startup");
         let msgs = read_until_ready(&mut stream).await;
         assert!(error_info(&msgs).is_none(), "startup failed: {msgs:?}");
-        stream
+        let key = msgs
+            .iter()
+            .find(|(kind, _)| *kind == b'K')
+            .map(|(_, p)| {
+                (
+                    i32::from_be_bytes(p[0..4].try_into().unwrap()),
+                    i32::from_be_bytes(p[4..8].try_into().unwrap()),
+                )
+            })
+            .expect("BackendKeyData in startup messages");
+        (stream, key.0, key.1)
     }
 
-    async fn raw_simple(stream: &mut TcpStream, sql: &str) -> Vec<(u8, Vec<u8>)> {
-        stream
-            .write_all(&frame(b'Q', &cstr(sql)))
-            .await
-            .expect("write simple");
-        read_until_ready(stream).await
+    /// Send a real CancelRequest packet (length, code 80877102, pid,
+    /// secret — no type byte) on a fresh connection.
+    async fn send_cancel_request(addr: SocketAddr, pid: i32, secret: i32) {
+        let mut cancel = TcpStream::connect(addr).await.expect("cancel connect");
+        let mut pkt = Vec::new();
+        pkt.extend_from_slice(&16i32.to_be_bytes());
+        pkt.extend_from_slice(&80877102i32.to_be_bytes());
+        pkt.extend_from_slice(&pid.to_be_bytes());
+        pkt.extend_from_slice(&secret.to_be_bytes());
+        cancel.write_all(&pkt).await.expect("write cancel");
     }
 
     fn parse_frame(stmt: &str, sql: &str) -> Vec<u8> {
@@ -1533,82 +2024,142 @@ mod pipeline {
         server.shutdown().await;
     }
 
-    /// #688 (review F3): a coalesced pipelined INSERT whose
-    /// statement deadline fires mid-flush must never report the
-    /// retry-safe 57014 *after* committing a prefix — a client
-    /// obeying the docs' "57014: yes, retry" would duplicate the
-    /// prefix. Timing-swept (the flush/deadline race has no fixed
-    /// point); ignored until #688 lands. Run explicitly:
-    ///   cargo test --all-features --test write_outcomes pipelined_insert_57014 -- --ignored --nocapture
+    /// #688 (review F3), deterministic: a coalesced pipelined INSERT
+    /// cancelled after a 512-execute prefix committed must report
+    /// 512 CommandCompletes plus 40003 — never the retry-safe 57014,
+    /// which would invite resending the batch and duplicating the
+    /// prefix. The fault-inject pause parks the build at execute
+    /// 512; the test sends a real CancelRequest packet, then
+    /// releases the build (the #688 fix's own forcing point).
+    #[cfg(feature = "fault-inject")]
     #[tokio::test(flavor = "multi_thread")]
-    #[ignore = "#688"]
-    async fn pipelined_insert_57014_prefix_never_committed_688() {
+    #[allow(clippy::await_holding_lock)]
+    async fn pipelined_insert_cancel_after_prefix_40003_deterministic() {
+        use esuyo_tsdb::{
+            arm_insert_many_pause, insert_many_pause_reached, release_insert_many_pause,
+        };
+        let _g = fault_lock();
         let dir = tempfile::tempdir().expect("tempdir");
         let (addr, server, engine) = start_disk_server(dir.path()).await;
-        let mut stream = raw_connect(addr).await;
+        let (mut stream, backend_pid, backend_secret) = raw_connect_with_key(addr).await;
         prepare_insert(&mut stream).await;
 
-        // Negative control: a tiny batch under a 1ms deadline is
-        // stopped before applying (no coalescing prefix exists).
-        let msgs = raw_simple(&mut stream, "SET statement_timeout = '1ms'").await;
-        assert!(error_info(&msgs).is_none(), "set timeout failed");
-        let (completes, err) = run_pipeline(&mut stream, 90, 1, 10, None).await;
-        let neg_rows = observed(&engine, 90, 1).len();
-        eprintln!("NEG_CONTROL sets=10 completes={completes} err={err:?} rows={neg_rows}");
-        assert_eq!(
-            neg_rows, 0,
-            "negative control: tiny timed-out batch applied rows"
-        );
-
-        let mut saw_57014 = false;
-        let mut violations: Vec<String> = Vec::new();
-        let mut attempts = 0usize;
-        for timeout_ms in [15u64, 20, 25, 30, 35, 40, 50, 65] {
-            for _rep in 0..3 {
-                attempts += 1;
-                let case = 100 + attempts as i64;
-                let msgs = raw_simple(
-                    &mut stream,
-                    &format!("SET statement_timeout = '{timeout_ms}ms'"),
-                )
-                .await;
-                assert!(
-                    error_info(&msgs).is_none(),
-                    "set timeout {timeout_ms} failed"
-                );
-                let (completes, err) = run_pipeline(&mut stream, case, 1, 2048, None).await;
-                let rows = observed(&engine, case, 1).len();
-                if let Some((code, _msg)) = &err {
-                    if code == "57014" {
-                        saw_57014 = true;
-                        if rows > 0 {
-                            violations.push(format!(
-                                "timeout={timeout_ms}ms completes={completes} committed_rows={rows}"
-                            ));
-                        }
-                    }
-                }
-                eprintln!(
-                    "SWEEP attempt={attempts} timeout_ms={timeout_ms} err={err:?} completes={completes} rows={rows}"
-                );
-            }
+        arm_insert_many_pause(512);
+        let mut blob = Vec::new();
+        for r in 0..1024i64 {
+            blob.extend_from_slice(&insert_pair(95, 1, r, "0"));
         }
-        matrix(
+        blob.extend_from_slice(&frame(b'S', &[]));
+        stream.write_all(&blob).await.expect("write pipeline");
+
+        let deadline = std::time::Instant::now() + Duration::from_secs(30);
+        while !insert_many_pause_reached() {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "insert-many pause never reached"
+            );
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        send_cancel_request(addr, backend_pid, backend_secret).await;
+        // Let the cancel watcher set the token before releasing, so
+        // the cancel lands exactly at the 512 boundary.
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        release_insert_many_pause();
+
+        let msgs = read_until_ready(&mut stream).await;
+        let completes = msgs.iter().filter(|(k, _)| *k == b'C').count();
+        let (code, msg) = error_info(&msgs).expect("cancelled pipeline must error");
+        let class = classify_wire(&code, &msg).expect("pipeline cancel code must be classified");
+        eprintln!(
+            "PIPELINE_CANCEL_512 completes={completes} code={code} class={class:?} msg={msg}"
+        );
+        require_fired(
             "insert-extended-pipeline",
             "single",
-            "statement-timeout-sweep",
-            saw_57014,
+            "insert-many-pause-cancel-at-512",
+            code == "40003" && class == RetryClass::Unknown,
         );
-        assert!(
-            saw_57014,
-            "NOT COVERED: no 57014 fired in {attempts} sweep attempts"
+        assert_eq!(
+            completes, 512,
+            "512 committed executes must each report CommandComplete"
         );
-        assert!(
-            violations.is_empty(),
-            "#688: 57014 reported after committed prefix in {} case(s): {:?} (attempts={attempts})",
-            violations.len(),
-            violations
+        assert_eq!(
+            code, "40003",
+            "prefix-committed cancel must be 40003, never 57014"
         );
+        let obs = observed(&engine, 95, 1);
+        assert_eq!(obs.len(), 512, "exactly the acked prefix may exist");
+        check_exactly_once(&obs, &wo_keys(95, 1, 0..512))
+            .expect("acked prefix must exist exactly once, nothing beyond it");
+        drop(stream);
+        server.shutdown().await;
+    }
+
+    /// Negative control for the deterministic case above, and P1
+    /// for the cancel-before-anything shape: the insert-many build
+    /// parks at boundary 0 (nothing appended/committed yet), a
+    /// real CancelRequest lands, and the pipeline must report the
+    /// honest retry-safe 57014 with zero completes and zero rows.
+    /// (Round-2 first version swept a 1ms statement_timeout over a
+    /// 10-set batch; on dev-02 the batch always finished inside
+    /// 1ms — 5/5 attempts completed — so the pause replaces the
+    /// luck. The assertion is unchanged: 57014 means no effect.)
+    #[cfg(feature = "fault-inject")]
+    #[tokio::test(flavor = "multi_thread")]
+    #[allow(clippy::await_holding_lock)]
+    async fn pipelined_insert_cancel_before_first_execute_57014_no_effect() {
+        use esuyo_tsdb::{
+            arm_insert_many_pause, insert_many_pause_reached, release_insert_many_pause,
+        };
+        let _g = fault_lock();
+        let dir = tempfile::tempdir().expect("tempdir");
+        let (addr, server, engine) = start_disk_server(dir.path()).await;
+        let (mut stream, backend_pid, backend_secret) = raw_connect_with_key(addr).await;
+        prepare_insert(&mut stream).await;
+
+        // The checkpoint fires only at 32-set boundaries
+        // (`s & 31 == 0` in the build loop), so 0 is the
+        // before-the-first-execute park: nothing is appended yet.
+        arm_insert_many_pause(0);
+        let mut blob = Vec::new();
+        for r in 0..100i64 {
+            blob.extend_from_slice(&insert_pair(90, 1, r, "0"));
+        }
+        blob.extend_from_slice(&frame(b'S', &[]));
+        stream.write_all(&blob).await.expect("write pipeline");
+
+        let deadline = std::time::Instant::now() + Duration::from_secs(30);
+        while !insert_many_pause_reached() {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "insert-many pause at 0 never reached"
+            );
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        send_cancel_request(addr, backend_pid, backend_secret).await;
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        release_insert_many_pause();
+
+        let msgs = read_until_ready(&mut stream).await;
+        let completes = msgs.iter().filter(|(k, _)| *k == b'C').count();
+        let (code, msg) = error_info(&msgs).expect("cancelled pipeline must error");
+        let class = classify_wire(&code, &msg).expect("pipeline cancel code must be classified");
+        let rows = observed(&engine, 90, 1).len();
+        eprintln!(
+            "PIPELINE_CANCEL_EARLY completes={completes} code={code} class={class:?} rows={rows} msg={msg}"
+        );
+        require_fired(
+            "insert-extended-pipeline",
+            "single",
+            "insert-many-pause-cancel-at-0",
+            code == "57014" && class == RetryClass::RetrySafe && completes == 0 && rows == 0,
+        );
+        assert_eq!(
+            completes, 0,
+            "nothing may be acked before the first execute lands"
+        );
+        assert_eq!(rows, 0, "57014 must mean nothing applied (P1)");
+        check_no_effect(&observed(&engine, 90, 1), 90, 1).expect("P1 violated");
         drop(stream);
         server.shutdown().await;
     }
@@ -1908,6 +2459,246 @@ mod cluster {
         drop(gw_client);
         drop(leader_client);
         drop(replica_client);
+        gw.shutdown().await;
+    }
+
+    // ---- raw pgwire helpers for the gateway F7 case (extended
+    // pipeline through the gateway, literal SQL, no params) ----
+
+    #[cfg(feature = "fault-inject")]
+    fn gw_frame(kind: u8, payload: &[u8]) -> Vec<u8> {
+        let mut out = Vec::with_capacity(payload.len() + 5);
+        out.push(kind);
+        out.extend_from_slice(&((payload.len() + 4) as i32).to_be_bytes());
+        out.extend_from_slice(payload);
+        out
+    }
+
+    #[cfg(feature = "fault-inject")]
+    fn gw_cstr(s: &str) -> Vec<u8> {
+        let mut v = s.as_bytes().to_vec();
+        v.push(0);
+        v
+    }
+
+    #[cfg(feature = "fault-inject")]
+    async fn gw_read_until_ready(stream: &mut tokio::net::TcpStream) -> Vec<(u8, Vec<u8>)> {
+        use tokio::io::AsyncReadExt;
+        let mut msgs = Vec::new();
+        loop {
+            let mut header = [0u8; 5];
+            tokio::time::timeout(Duration::from_secs(60), stream.read_exact(&mut header))
+                .await
+                .expect("read header timeout")
+                .expect("read header");
+            let len = i32::from_be_bytes([header[1], header[2], header[3], header[4]]);
+            assert!((4..=64 * 1024 * 1024).contains(&len), "bad frame len {len}");
+            let mut payload = vec![0u8; (len - 4) as usize];
+            stream.read_exact(&mut payload).await.expect("read payload");
+            let done = header[0] == b'Z';
+            msgs.push((header[0], payload));
+            if done {
+                return msgs;
+            }
+        }
+    }
+
+    #[cfg(feature = "fault-inject")]
+    fn gw_error_info(msgs: &[(u8, Vec<u8>)]) -> Option<(String, String)> {
+        msgs.iter()
+            .find(|(kind, _)| *kind == b'E')
+            .map(|(_, payload)| {
+                let (mut code, mut msg) = (String::new(), String::new());
+                let mut i = 0usize;
+                while i < payload.len() && payload[i] != 0 {
+                    let tag = payload[i];
+                    let start = i + 1;
+                    let mut end = start;
+                    while end < payload.len() && payload[end] != 0 {
+                        end += 1;
+                    }
+                    let val = String::from_utf8_lossy(&payload[start..end]).into_owned();
+                    match tag {
+                        b'C' => code = val,
+                        b'M' => msg = val,
+                        _ => {}
+                    }
+                    i = end + 1;
+                }
+                (code, msg)
+            })
+    }
+
+    #[cfg(feature = "fault-inject")]
+    async fn gw_raw_connect(addr: SocketAddr) -> tokio::net::TcpStream {
+        use tokio::io::AsyncWriteExt;
+        let mut stream = tokio::net::TcpStream::connect(addr)
+            .await
+            .expect("raw gateway connect");
+        let mut body = Vec::new();
+        body.extend_from_slice(&196_608i32.to_be_bytes());
+        body.extend_from_slice(&gw_cstr("user"));
+        body.extend_from_slice(&gw_cstr("esuyo"));
+        body.extend_from_slice(&gw_cstr("database"));
+        body.extend_from_slice(&gw_cstr("esuyo"));
+        body.push(0);
+        let mut pkt = Vec::new();
+        pkt.extend_from_slice(&((body.len() + 4) as i32).to_be_bytes());
+        pkt.extend_from_slice(&body);
+        stream.write_all(&pkt).await.expect("write startup");
+        let msgs = gw_read_until_ready(&mut stream).await;
+        assert!(
+            gw_error_info(&msgs).is_none(),
+            "gateway startup failed: {msgs:?}"
+        );
+        stream
+    }
+
+    #[cfg(feature = "fault-inject")]
+    fn gw_parse(stmt: &str, sql: &str) -> Vec<u8> {
+        let mut pl = gw_cstr(stmt);
+        pl.extend_from_slice(&gw_cstr(sql));
+        pl.extend_from_slice(&0i16.to_be_bytes());
+        gw_frame(b'P', &pl)
+    }
+
+    #[cfg(feature = "fault-inject")]
+    fn gw_bind_execute(stmt: &str) -> Vec<u8> {
+        let mut pl = gw_cstr("");
+        pl.extend_from_slice(&gw_cstr(stmt));
+        pl.extend_from_slice(&0i16.to_be_bytes());
+        pl.extend_from_slice(&0i16.to_be_bytes());
+        pl.extend_from_slice(&0i16.to_be_bytes());
+        let mut out = gw_frame(b'B', &pl);
+        let mut ex = gw_cstr("");
+        ex.extend_from_slice(&0i32.to_be_bytes());
+        out.extend_from_slice(&gw_frame(b'E', &ex));
+        out
+    }
+
+    /// #688 F7 deterministic: an unpinned gateway extended pipeline
+    /// whose first statement completes (its CommandComplete reaches
+    /// the client through the gateway) and whose second statement
+    /// then gets the leader-side poison refusal (25006) must NOT be
+    /// resent to another node — stmt1 would apply twice. Forcing:
+    /// `arm_update_pause_for("wo2")` parks stmt2 on the leader; the
+    /// test poisons the leader's apply path, then releases the
+    /// pause. (A multi-statement simple Query cannot show this:
+    /// its implicit segment rolls stmt1 back with stmt2, which the
+    /// first version of this case observed — cnt stayed 0.)
+    #[cfg(feature = "fault-inject")]
+    #[tokio::test(flavor = "multi_thread")]
+    async fn gateway_batch_stmt2_refused_after_stmt1_not_resent_688f7() {
+        use tokio::io::AsyncWriteExt;
+        let cluster = Cluster::start().await;
+        let leader_client = client_at(cluster.leader.pg_addr).await;
+        leader_client
+            .simple_query(WO_DDL)
+            .await
+            .expect("create wo on leader");
+        leader_client
+            .simple_query(&WO_DDL.replace("TABLE wo", "TABLE wo2"))
+            .await
+            .expect("create wo2 on leader");
+        leader_client
+            .simple_query(&wo_insert_sql(50, 1, 1))
+            .await
+            .expect("seed wo");
+        leader_client
+            .simple_query("INSERT INTO wo2 VALUES ('2026-12-11 10:00:00', 'S1', 51, 1, 0, 0)")
+            .await
+            .expect("seed wo2");
+
+        let gw: GatewayHandle = gw_start(cluster.gw_config()).await.expect("gateway");
+        let mut stream = gw_raw_connect(gw.local_addr()).await;
+
+        // Parse both UPDATEs first (own Sync), then pipeline them.
+        let mut prep = gw_parse("s1", "UPDATE wo SET cnt = cnt + 1 WHERE case_id = 50");
+        prep.extend_from_slice(&gw_parse(
+            "s2",
+            "UPDATE wo2 SET cnt = cnt + 1 WHERE case_id = 51",
+        ));
+        prep.extend_from_slice(&gw_frame(b'S', &[]));
+        stream.write_all(&prep).await.expect("write parses");
+        let msgs = gw_read_until_ready(&mut stream).await;
+        assert!(
+            gw_error_info(&msgs).is_none(),
+            "gateway parse failed: {msgs:?}"
+        );
+
+        esuyo_tsdb::arm_update_pause_for("wo2");
+        let mut blob = gw_bind_execute("s1");
+        blob.extend_from_slice(&gw_bind_execute("s2"));
+        blob.extend_from_slice(&gw_frame(b'S', &[]));
+        stream.write_all(&blob).await.expect("write pipeline");
+
+        let deadline = std::time::Instant::now() + Duration::from_secs(30);
+        while !esuyo_tsdb::update_pause_reached() {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "wo2 UPDATE pause never reached"
+            );
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        // Poison the leader's apply path, then let stmt2 proceed:
+        // its commit must be refused leader-side (25006).
+        cluster
+            .leader
+            .state
+            .poison_apply("write-outcomes F7 poison".to_string());
+        esuyo_tsdb::release_update_pause();
+
+        let msgs = gw_read_until_ready(&mut stream).await;
+        let completes_before_error = msgs
+            .iter()
+            .take_while(|(kind, _)| *kind != b'E')
+            .filter(|(kind, _)| *kind == b'C')
+            .count();
+        let (code, msg) = gw_error_info(&msgs).expect("stmt2 must error on poisoned leader");
+        let class = classify_wire(&code, &msg).expect("gateway stmt2 code must be classified");
+        eprintln!(
+            "GATEWAY_F7 completes_before_error={completes_before_error} code={code} class={class:?} msg={msg}"
+        );
+        assert_eq!(class, RetryClass::RetrySafe, "25006 is retry-safe");
+        assert!(
+            completes_before_error >= 1,
+            "stmt1 CommandComplete must reach the client before stmt2 fails: {msgs:?}"
+        );
+
+        let obs1 = observed_cnt(&cluster.leader.engine, 50, 1);
+        eprintln!("GATEWAY_F7 stmt1 observed={obs1:?}");
+        assert_eq!(
+            obs1,
+            vec![((50, 1, 0), 1)],
+            "stmt1 must be applied exactly once (batch must not be resent)"
+        );
+        let rows2 = engine_rows(
+            &cluster.leader.engine,
+            "SELECT case_id, stmt_id, row_id, cnt FROM wo2 WHERE case_id = 51",
+        );
+        eprintln!("GATEWAY_F7 stmt2 rows={rows2:?}");
+        assert_eq!(
+            rows2.first().and_then(|r| r.get(3)),
+            Some(&esuyo_tsdb::Value::Long(0)),
+            "refused stmt2 must apply nothing"
+        );
+        // Give any (buggy) resent batch a moment to land, then
+        // re-check stmt1 was not applied a second time.
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        let obs1_after = observed_cnt(&cluster.leader.engine, 50, 1);
+        assert_eq!(
+            obs1_after,
+            vec![((50, 1, 0), 1)],
+            "stmt1 applied more than once after settle (resent batch?)"
+        );
+        require_fired(
+            "gateway-extended-pipeline",
+            "gateway",
+            "stmt2-poisoned-25006-after-stmt1",
+            code == "25006" && completes_before_error >= 1,
+        );
+
+        drop(leader_client);
         gw.shutdown().await;
     }
 }

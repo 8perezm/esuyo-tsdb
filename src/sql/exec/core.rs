@@ -420,6 +420,120 @@ pub(crate) fn batch_fault_checkpoint(point: u32) -> Result<()> {
     Ok(())
 }
 
+/// Deterministic pause inside the per-row-commit loops (fault-inject
+/// only, #689 round 2): armed at an applied-row count, the statement
+/// thread parks right after that many rows landed, letting a test
+/// cancel the statement with a known applied count. Bounded so a
+/// stranded test cannot spin a thread forever.
+#[cfg(any(test, feature = "fault-inject"))]
+static PER_ROW_PAUSE_AT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(u64::MAX);
+#[cfg(any(test, feature = "fault-inject"))]
+static PER_ROW_PAUSE_REACHED: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+#[cfg(any(test, feature = "fault-inject"))]
+static PER_ROW_PAUSE_RELEASE: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+
+#[cfg(any(test, feature = "fault-inject"))]
+#[allow(dead_code)]
+pub fn arm_per_row_pause_after(applied: u64) {
+    PER_ROW_PAUSE_REACHED.store(false, std::sync::atomic::Ordering::SeqCst);
+    PER_ROW_PAUSE_RELEASE.store(false, std::sync::atomic::Ordering::SeqCst);
+    PER_ROW_PAUSE_AT.store(applied, std::sync::atomic::Ordering::SeqCst);
+}
+
+#[cfg(any(test, feature = "fault-inject"))]
+#[allow(dead_code)]
+pub fn per_row_pause_reached() -> bool {
+    PER_ROW_PAUSE_REACHED.load(std::sync::atomic::Ordering::SeqCst)
+}
+
+#[cfg(any(test, feature = "fault-inject"))]
+#[allow(dead_code)]
+pub fn release_per_row_pause() {
+    PER_ROW_PAUSE_RELEASE.store(true, std::sync::atomic::Ordering::SeqCst);
+}
+
+#[cfg(any(test, feature = "fault-inject"))]
+fn pause_park(
+    at: &std::sync::atomic::AtomicU64,
+    reached: &std::sync::atomic::AtomicBool,
+    release: &std::sync::atomic::AtomicBool,
+    applied: u64,
+) {
+    if at.load(std::sync::atomic::Ordering::SeqCst) == applied {
+        at.store(u64::MAX, std::sync::atomic::Ordering::SeqCst);
+        reached.store(true, std::sync::atomic::Ordering::SeqCst);
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(60);
+        while !release.load(std::sync::atomic::Ordering::SeqCst)
+            && std::time::Instant::now() < deadline
+        {
+            std::thread::yield_now();
+        }
+        reached.store(false, std::sync::atomic::Ordering::SeqCst);
+    }
+}
+
+#[cfg(any(test, feature = "fault-inject"))]
+pub(crate) fn per_row_pause_checkpoint(applied: u64) {
+    pause_park(
+        &PER_ROW_PAUSE_AT,
+        &PER_ROW_PAUSE_REACHED,
+        &PER_ROW_PAUSE_RELEASE,
+        applied,
+    );
+}
+
+#[cfg(not(any(test, feature = "fault-inject")))]
+pub(crate) fn per_row_pause_checkpoint(_applied: u64) {}
+
+/// Separate pause state for the ON CONFLICT standalone loop:
+/// sharing `PER_ROW_PAUSE_*` let a parallel ON CONFLICT test in
+/// the same binary steal a FROM/USING test's park (and vice
+/// versa), observed in gate runs (#689 round 2).
+#[cfg(any(test, feature = "fault-inject"))]
+static ON_CONFLICT_PAUSE_AT: std::sync::atomic::AtomicU64 =
+    std::sync::atomic::AtomicU64::new(u64::MAX);
+#[cfg(any(test, feature = "fault-inject"))]
+static ON_CONFLICT_PAUSE_REACHED: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+#[cfg(any(test, feature = "fault-inject"))]
+static ON_CONFLICT_PAUSE_RELEASE: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+
+#[cfg(any(test, feature = "fault-inject"))]
+#[allow(dead_code)]
+pub fn arm_on_conflict_pause_after(applied: u64) {
+    ON_CONFLICT_PAUSE_REACHED.store(false, std::sync::atomic::Ordering::SeqCst);
+    ON_CONFLICT_PAUSE_RELEASE.store(false, std::sync::atomic::Ordering::SeqCst);
+    ON_CONFLICT_PAUSE_AT.store(applied, std::sync::atomic::Ordering::SeqCst);
+}
+
+#[cfg(any(test, feature = "fault-inject"))]
+#[allow(dead_code)]
+pub fn on_conflict_pause_reached() -> bool {
+    ON_CONFLICT_PAUSE_REACHED.load(std::sync::atomic::Ordering::SeqCst)
+}
+
+#[cfg(any(test, feature = "fault-inject"))]
+#[allow(dead_code)]
+pub fn release_on_conflict_pause() {
+    ON_CONFLICT_PAUSE_RELEASE.store(true, std::sync::atomic::Ordering::SeqCst);
+}
+
+#[cfg(any(test, feature = "fault-inject"))]
+pub(crate) fn on_conflict_pause_checkpoint(applied: u64) {
+    pause_park(
+        &ON_CONFLICT_PAUSE_AT,
+        &ON_CONFLICT_PAUSE_REACHED,
+        &ON_CONFLICT_PAUSE_RELEASE,
+        applied,
+    );
+}
+
+#[cfg(not(any(test, feature = "fault-inject")))]
+pub(crate) fn on_conflict_pause_checkpoint(_applied: u64) {}
+
 /// Per-row-commit statements (`UPDATE … FROM`, `DELETE … USING`,
 /// #688 F5): rows applied by earlier iterations stay committed when
 /// a later iteration fails, so a retryable error must not invite a

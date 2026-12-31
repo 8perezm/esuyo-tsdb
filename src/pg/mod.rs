@@ -190,11 +190,17 @@ use self::classify::stmt_and_chain;
 use self::classify::stmt_end_and_chain;
 use self::classify::strip_leading_comments;
 use self::classify::take_parse_complete_markers;
+#[cfg(feature = "fault-inject")]
+pub use self::copy_resp::arm_copy_finish_panic_after_once;
+#[cfg(feature = "fault-inject")]
+pub use self::copy_resp::arm_copy_from_file_panic_after_once;
 use self::copy_resp::copy_from_file_response;
 use self::copy_resp::copy_out_response;
 use self::copy_resp::copy_to_file_response;
 use self::copy_resp::start_copy_in;
 use self::copy_resp::EsuyoCopyHandler;
+#[cfg(feature = "fault-inject")]
+pub use self::core::arm_implicit_commit_panic_after_once;
 use self::core::array_elem_oid;
 use self::core::await_blocking_with_grace;
 #[cfg(test)]

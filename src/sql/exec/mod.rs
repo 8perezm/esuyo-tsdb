@@ -306,6 +306,10 @@ pub(crate) use self::copy::CopyTxState;
 use self::core::any_layout_inflight;
 use self::core::apply_offset_limit;
 #[cfg(any(test, feature = "fault-inject"))]
+pub use self::core::arm_on_conflict_pause_after;
+#[cfg(any(test, feature = "fault-inject"))]
+pub use self::core::arm_per_row_pause_after;
+#[cfg(any(test, feature = "fault-inject"))]
 pub use self::core::arm_query_pause_for_token;
 #[cfg(any(test, feature = "fault-inject"))]
 pub use self::core::arm_query_pause_next;
@@ -378,6 +382,9 @@ use self::core::normalize_cmp;
 #[cfg(feature = "fault-inject")]
 pub(crate) use self::core::note_bars_fastpath_hit;
 use self::core::ns_midpoint;
+pub(crate) use self::core::on_conflict_pause_checkpoint;
+#[cfg(any(test, feature = "fault-inject"))]
+pub use self::core::on_conflict_pause_reached;
 use self::core::os_entry;
 use self::core::os_extract;
 use self::core::overflow_msg;
@@ -385,6 +392,9 @@ use self::core::overflow_msg;
 use self::core::park_at_query_pause;
 use self::core::parse_bool_text;
 pub(crate) use self::core::per_row_applied_failure;
+pub(crate) use self::core::per_row_pause_checkpoint;
+#[cfg(any(test, feature = "fault-inject"))]
+pub use self::core::per_row_pause_reached;
 use self::core::push_numeric16;
 use self::core::push_numeric8;
 use self::core::push_range_tasks;
@@ -396,6 +406,10 @@ pub(crate) use self::core::query_pause_at_wait_for_seq;
 pub use self::core::query_pause_reached;
 use self::core::raise_lo;
 pub(crate) use self::core::reject_serial_in_raft;
+#[cfg(any(test, feature = "fault-inject"))]
+pub use self::core::release_on_conflict_pause;
+#[cfg(any(test, feature = "fault-inject"))]
+pub use self::core::release_per_row_pause;
 #[cfg(any(test, feature = "fault-inject"))]
 pub use self::core::release_query_pause;
 #[cfg(feature = "fault-inject")]
