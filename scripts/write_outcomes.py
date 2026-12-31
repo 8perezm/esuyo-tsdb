@@ -38,7 +38,9 @@ import os
 import pathlib
 import random
 import re
+import select
 import shutil
+import socket
 import subprocess
 import sys
 import threading
@@ -326,6 +328,416 @@ def oracle_self_test():
     return 1 if v else 0
 
 
+
+# ---------------------------------------------------------------------------
+# Raw pgwire client for pipelined parameterized INSERTs (#689 round 4).
+#
+# The pipeline oracle must count what the CLIENT received: CommandComplete
+# frames seen on this side of the wire before any ErrorResponse. The
+# server's own error text ("N execute(s) committed") is never the oracle;
+# when present it is cross-checked against the client-side count.
+# ---------------------------------------------------------------------------
+
+PIPELINE_SQL = ("INSERT INTO wo (ts, sym, case_id, stmt_id, row_id, cnt) "
+                "VALUES ($1, $2, $3, $4, $5, $6)")
+
+
+def pipeline_params(case, stmt, nrows):
+    """Bind parameters (text format) for nrows pipeline executes."""
+    return [(BASE_TS.encode(), f"S{r % 7}".encode(), str(case).encode(),
+             str(stmt).encode(), str(r).encode(), b"0") for r in range(nrows)]
+
+
+def _cstr(b):
+    return b + b"\x00"
+
+
+def _error_fields(payload):
+    fields = {}
+    i = 0
+    while i < len(payload) and payload[i] != 0:
+        code = chr(payload[i])
+        j = payload.index(0, i + 1)
+        fields[code] = payload[i + 1:j].decode("utf-8", "replace")
+        i = j + 1
+    return fields
+
+
+def _claimed_committed(msg):
+    m = re.search(r"(\d+) execute\(s\) committed", msg or "")
+    return int(m.group(1)) if m else None
+
+
+class RawPgClient:
+    """Minimal trust-auth pgwire client: Parse once, then Bind/Execute
+    pipelining with client-side CommandComplete counting.
+
+    `run_pipeline` sends Bind/Execute pairs for every parameter set,
+    optionally cancelling via a real CancelRequest packet once the
+    client has seen `cancel_after` CommandCompletes, and returns a dict:
+    {acks, code, msg, claimed, error}. `acks` is counted here, on the
+    client, never taken from the server's message.
+    """
+
+    def __init__(self, port):
+        self.port = port
+        self.sock = None
+        self._buf = bytearray()
+        self.pid = 0
+        self.secret = 0
+
+    @staticmethod
+    def _frame(kind, payload=b""):
+        return kind + (len(payload) + 4).to_bytes(4, "big") + payload
+
+    def _next_msg(self, timeout):
+        deadline = time.monotonic() + timeout
+        while True:
+            if len(self._buf) >= 5:
+                ln = int.from_bytes(self._buf[1:5], "big")
+                if len(self._buf) >= 1 + ln:
+                    kind = chr(self._buf[0])
+                    payload = bytes(self._buf[5:1 + ln])
+                    del self._buf[:1 + ln]
+                    return kind, payload
+            remain = deadline - time.monotonic()
+            if remain <= 0:
+                return None
+            r, _, _ = select.select([self.sock], [], [], min(remain, 1.0))
+            if r:
+                data = self.sock.recv(65536)
+                if not data:
+                    raise ConnectionError("server closed the connection")
+                self._buf.extend(data)
+
+    def connect(self):
+        self.sock = socket.create_connection(("127.0.0.1", self.port), timeout=10)
+        body = ((196608).to_bytes(4, "big") + b"user\x00esuyo\x00"
+                + b"database\x00esuyo\x00\x00")
+        self.sock.sendall((len(body) + 4).to_bytes(4, "big") + body)
+        deadline = time.monotonic() + 15
+        while time.monotonic() < deadline:
+            m = self._next_msg(15)
+            if m is None:
+                raise TimeoutError("startup: no ReadyForQuery")
+            kind, payload = m
+            if kind == "K":
+                self.pid = int.from_bytes(payload[0:4], "big", signed=True)
+                self.secret = int.from_bytes(payload[4:8], "big", signed=True)
+            elif kind == "R":
+                auth = int.from_bytes(payload[0:4], "big")
+                if auth != 0:
+                    raise RuntimeError(f"unsupported auth type {auth} (tester uses trust)")
+            elif kind == "E":
+                raise RuntimeError(f"startup error: {_error_fields(payload)}")
+            elif kind == "Z":
+                return
+
+    def simple_query(self, sql):
+        """Run one simple Query; return the error-fields dict or None."""
+        self.sock.sendall(self._frame(b"Q", _cstr(sql.encode())))
+        err = None
+        deadline = time.monotonic() + 30
+        while time.monotonic() < deadline:
+            m = self._next_msg(30)
+            if m is None:
+                raise TimeoutError(f"simple_query {sql[:40]!r}: no ReadyForQuery")
+            kind, payload = m
+            if kind == "E" and err is None:
+                err = _error_fields(payload)
+            elif kind == "Z":
+                return err
+
+    def prepare(self):
+        payload = _cstr(b"woins") + _cstr(PIPELINE_SQL.encode()) + (0).to_bytes(2, "big")
+        blob = self._frame(b"P", payload) + self._frame(b"S")
+        self.sock.sendall(blob)
+        err = None
+        deadline = time.monotonic() + 30
+        while time.monotonic() < deadline:
+            m = self._next_msg(30)
+            if m is None:
+                raise TimeoutError("prepare: no ReadyForQuery")
+            kind, pl = m
+            if kind == "E" and err is None:
+                err = _error_fields(pl)
+            elif kind == "Z":
+                break
+        if err is not None:
+            raise RuntimeError(f"prepare failed: {err}")
+
+    @staticmethod
+    def _bind_execute_pair(params):
+        p = _cstr(b"") + _cstr(b"woins")
+        p += (1).to_bytes(2, "big") + (0).to_bytes(2, "big")
+        p += len(params).to_bytes(2, "big")
+        for param in params:
+            p += len(param).to_bytes(4, "big") + param
+        p += (0).to_bytes(2, "big")
+        bind = RawPgClient._frame(b"B", p)
+        exe = RawPgClient._frame(b"E", _cstr(b"") + (0).to_bytes(4, "big"))
+        return bind + exe
+
+    def send_cancel(self):
+        pkt = ((16).to_bytes(4, "big") + (80877102).to_bytes(4, "big")
+               + self.pid.to_bytes(4, "big", signed=True)
+               + self.secret.to_bytes(4, "big", signed=True))
+        with socket.create_connection(("127.0.0.1", self.port), timeout=10) as c:
+            c.sendall(pkt)
+
+    def run_pipeline(self, params_list, flush_every=None, cancel_after=None,
+                     timeout_s=120):
+        """Send all Bind/Execute pairs, then read frames counting
+        CommandComplete ('C') client-side until ReadyForQuery.
+
+        With `flush_every`, a Flush frame follows every that many pairs
+        (the pairs are still sent ahead of reading, true pipelining).
+        With `cancel_after`, a CancelRequest is sent as soon as this
+        client has counted that many CommandCompletes; the remaining
+        response stream (further completes, then the ErrorResponse) is
+        still counted to the end.
+        """
+        acks = 0
+        err = None
+        cancel_sent = False
+        synced = False
+
+        def handle(kind, payload):
+            nonlocal acks, err
+            if kind == "C":
+                acks += 1
+            elif kind == "E" and err is None:
+                err = _error_fields(payload)
+
+        blob = bytearray()
+        for i, params in enumerate(params_list):
+            blob += self._bind_execute_pair(params)
+            if flush_every and (i + 1) % flush_every == 0:
+                blob += self._frame(b"H")
+        blob += self._frame(b"S")
+        synced = True
+        self.sock.sendall(bytes(blob))
+        deadline = time.monotonic() + timeout_s
+        while time.monotonic() < deadline:
+            m = self._next_msg(5)
+            if m is None:
+                if err is not None:
+                    break
+                continue
+            kind, payload = m
+            handle(kind, payload)
+            if (cancel_after is not None and not cancel_sent
+                    and acks >= cancel_after):
+                cancel_sent = True
+                try:
+                    self.send_cancel()
+                except Exception:
+                    pass
+            if kind == "Z":
+                break
+        else:
+            raise TimeoutError(f"pipeline: no ReadyForQuery within {timeout_s}s "
+                               f"(acks={acks} err={err})")
+        code = (err or {}).get("C", "") if err else ""
+        msg = (err or {}).get("M", "") if err else ""
+        return {"acks": acks, "code": code, "msg": msg,
+                "claimed": _claimed_committed(msg), "error": err is not None,
+                "cancel_sent": cancel_sent, "synced": synced}
+
+
+    def run_pipeline_chunked(self, params_list, chunk=64, cancel_after=None,
+                             timeout_s=120):
+        """Flush-split pipeline: send `chunk` Bind/Execute pairs plus a
+        Flush, read that chunk's CommandCompletes client-side, repeat.
+        Once `cancel_after` CommandCompletes have been counted on this
+        client, send a real CancelRequest; the following read stream
+        (further completes, then the ErrorResponse) is counted to the
+        end. Returns the same dict as run_pipeline."""
+        acks = 0
+        err = None
+        sent = 0
+        cancelled = False
+        deadline = time.monotonic() + timeout_s
+
+        def handle(kind, payload):
+            nonlocal acks, err
+            if kind == "C":
+                acks += 1
+            elif kind == "E" and err is None:
+                err = _error_fields(payload)
+
+        def read_until(want):
+            while acks < want and err is None:
+                if time.monotonic() > deadline:
+                    raise TimeoutError(
+                        f"chunked pipeline: timeout (acks={acks} want={want} err={err})")
+                m = self._next_msg(10)
+                if m is None:
+                    continue
+                handle(*m)
+
+        while sent < len(params_list) and err is None:
+            part = params_list[sent:sent + chunk]
+            blob = bytearray()
+            for params in part:
+                blob += self._bind_execute_pair(params)
+            blob += self._frame(b"H")
+            self.sock.sendall(bytes(blob))
+            sent += len(part)
+            read_until(acks + len(part))
+            if (cancel_after is not None and not cancelled
+                    and acks >= cancel_after and sent < len(params_list)):
+                cancelled = True
+                try:
+                    self.send_cancel()
+                except Exception:
+                    pass
+        self.sock.sendall(self._frame(b"S"))
+        while True:
+            if time.monotonic() > deadline:
+                raise TimeoutError(f"chunked pipeline: no ReadyForQuery (acks={acks} err={err})")
+            m = self._next_msg(10)
+            if m is None:
+                continue
+            kind, payload = m
+            handle(kind, payload)
+            if kind == "Z":
+                break
+        code = (err or {}).get("C", "") if err else ""
+        msg = (err or {}).get("M", "") if err else ""
+        return {"acks": acks, "code": code, "msg": msg,
+                "claimed": _claimed_committed(msg), "error": err is not None,
+                "cancel_sent": cancelled, "synced": True}
+
+    def close(self):
+        try:
+            if self.sock is not None:
+                self.sock.sendall(self._frame(b"X"))
+                self.sock.close()
+        except Exception:
+            pass
+        self.sock = None
+
+
+def _fake_pipeline_runner(res, present_rows):
+    """Runner stub whose pipeline client returns a fixed result dict;
+    drives op_pipeline's client-ack oracle without a server."""
+    class FakeClient:
+        def __init__(self, port):
+            self.calls = 0
+            self.res = res
+
+        def connect(self):
+            pass
+
+        def simple_query(self, sql):
+            return None
+
+        def prepare(self):
+            pass
+
+        def run_pipeline(self, params_list, flush_every=None, cancel_after=None):
+            self.calls += 1
+            return dict(self.res, acks=self.res["acks"])
+
+        def run_pipeline_chunked(self, params_list, chunk=64, cancel_after=None):
+            self.calls += 1
+            return dict(self.res, acks=self.res["acks"])
+
+        def close(self):
+            pass
+
+    r = Runner.__new__(Runner)
+    r.mode = "single"
+    r.seed = 7
+    r.rng = random.Random(7)
+    r.oracle = Oracle()
+    r.oracle.ctx_base = "python3 scripts/write_outcomes.py --self-test"
+    r.matrix = collections.Counter()
+    r.attempts = collections.Counter()
+    r.case_seq = 0
+    r.seq_values = {}
+    r._cur_route = "single"
+    r.single = type("S", (), {"port": 5432})()
+    r.cluster = None
+    r._pipeline_cal_ms = {}
+    fake = FakeClient(5432)
+    r.pipeline_client_factory = lambda port: fake
+    obs = collections.Counter({k: 1 for k in present_rows})
+    r.leader_observed = lambda route: (obs, {k: 0 for k in obs})
+    return r, fake, obs
+
+
+def pipeline_client_self_test():
+    """F3c/F3d equivalents for the CLIENT-side ack oracle (round 4):
+    the server's stated count is never trusted, and a retry-safe code
+    after client completions is a violation that is never resent."""
+    v = cu.Violations()
+    n = 0
+
+    def fired(cond, label):
+        nonlocal n
+        n += 1
+        v.check(cond, f"pipeline client-ack detector did not fire: {label}")
+
+    # F3c: client saw 100 CommandCompletes, 50 rows present, server
+    # claims "50 execute(s) committed" (matches present, lies low).
+    r, fake, obs = _fake_pipeline_runner(
+        {"acks": 100, "code": "40003",
+         "msg": "outcome unknown: 50 execute(s) committed before the failure",
+         "claimed": 50, "error": True, "cancel_sent": True},
+        row_keys(1, 1, 50))
+    out = r.op_pipeline("single", mode="cancel", cancel_after=100)
+    fired(any("server claimed 50" in x and "100 CommandComplete" in x
+              for x in r.oracle.violations),
+          "F3c server-claimed-vs-client count (N=1)")
+    fired(any("100 execute(s) acknowledged but 50 row(s) present" in x
+              for x in r.oracle.violations),
+          "F3c client acks vs present rows (N=1)")
+
+    # F3d: client saw 163 CommandCompletes, 0 rows applied, 57014 with
+    # no stated count. Must be a P1 violation and never resent.
+    r, fake, obs = _fake_pipeline_runner(
+        {"acks": 163, "code": "57014",
+         "msg": "canceling statement due to statement timeout",
+         "claimed": None, "error": True, "cancel_sent": True},
+        [])
+    out = r.op_pipeline("single", mode="cancel", cancel_after=163)
+    fired(any("P1 insert-pipeline" in x and "client_acks=163" in x
+              for x in r.oracle.violations),
+          "F3d retry-safe after client completions (N=1)")
+    fired(fake.calls == 1,
+          "F3d batch never resent after client-acknowledged prefix (N=1)")
+
+    # Control: honest 40003 prefix (acks == claimed == present).
+    r, fake, obs = _fake_pipeline_runner(
+        {"acks": 50, "code": "40003",
+         "msg": "outcome unknown: 50 execute(s) committed before the failure",
+         "claimed": 50, "error": True, "cancel_sent": True},
+        row_keys(1, 1, 50))
+    out = r.op_pipeline("single", mode="cancel", cancel_after=50)
+    fired(out == "unknown" and not r.oracle.violations,
+          "honest-prefix control stays clean (N=1)")
+    fired(r.matrix[("insert-pipeline", "single", "cancel-after-prefix")] == 1,
+          "prefix cell fired on observed prefix (N=1)")
+
+    # Control: clean ack (acks == sent == present).
+    r, fake, obs = _fake_pipeline_runner(
+        {"acks": 600, "code": "", "msg": "", "claimed": None,
+         "error": False, "cancel_sent": False},
+        row_keys(1, 1, 600))
+    out = r.op_pipeline("single", mode="plain")
+    fired(out == "acked" and not r.oracle.violations,
+          "clean-ack control stays clean (N=1)")
+
+    print(f"PIPELINE_CLIENT_SELF_TEST N={n} violations={len(v)}", flush=True)
+    if v:
+        v.report("PIPELINE CLIENT SELF-TEST FAILED")
+    else:
+        print("PIPELINE_CLIENT_SELF_TEST PASSED: F3c/F3d fail the oracle", flush=True)
+    return 1 if v else 0
+
+
 # ---------------------------------------------------------------------------
 # Row generation.
 # ---------------------------------------------------------------------------
@@ -557,6 +969,8 @@ class Runner:
             f"--minutes {minutes} --workdir {workdir}")
         self.single = None
         self.cluster = None
+        self._pipeline_cal_ms = {}
+        self.pipeline_client_factory = RawPgClient
         import psycopg  # noqa: F401  (fail early with a clear error)
         self._psycopg = psycopg
 
@@ -749,103 +1163,218 @@ class Runner:
                                fault=fault, timeout_ms=timeout)
         return outcome
 
-    def op_pipeline(self, route):
-        """Pipelined batch (#688 shape): 600 executes, small timeout.
+    def _pipeline_client(self, port):
+        factory = getattr(self, "pipeline_client_factory", RawPgClient)
+        return factory(port)
 
-        The acknowledged-execute count is taken from the server's own
-        error message on failure ("N execute(s) committed before the
-        failure") and reconciled against the rows actually present;
-        on a clean ack every execute was acknowledged. Every exit
-        path marks the cell exactly once, with `fired` set only when
-        a 57014/40003 was actually observed.
+    def _calibrate_pipeline(self, route):
+        """Measure one untimed parameterized pipeline build (ms) for
+        this route, once, so timeout attempts can be set as a fraction
+        of a measured duration instead of a guessed fixed timeout."""
+        cal = getattr(self, "_pipeline_cal_ms", None)
+        if cal is None:
+            cal = self._pipeline_cal_ms = {}
+        if route in cal:
+            return cal[route]
+        case = self.next_case()
+        n = 20000
+        port = self.route_port(route)
+        client = self._pipeline_client(port)
+        try:
+            client.connect()
+            err = client.simple_query("SET statement_timeout = '0ms'")
+            if err:
+                raise RuntimeError(f"calibration SET failed: {err}")
+            client.prepare()
+            t0 = time.monotonic()
+            res = client.run_pipeline(pipeline_params(case, 1, n))
+            dur_ms = (time.monotonic() - t0) * 1000
+            print(f"  PIPELINE_CAL route={route} n={n} ms={dur_ms:.0f} "
+                  f"acks={res['acks']} code={res['code'] or 'acked'}", flush=True)
+            if res["error"]:
+                raise RuntimeError(f"calibration pipeline errored: {res}")
+            if res["acks"] != n:
+                raise RuntimeError(f"calibration acks={res['acks']} != {n}")
+            for r in row_keys(case, 1, n):
+                self.oracle.alive[r] = 0
+        finally:
+            client.close()
+        cal[route] = dur_ms
+        return dur_ms
+
+    def op_pipeline(self, route, mode=None, cancel_after=None):
+        """Pipelined batch (#688 shape), parameterized executes.
+
+        The acknowledged count is counted CLIENT-side in
+        RawPgClient.run_pipeline (CommandComplete frames received
+        before any ErrorResponse); the server's error text is never
+        the oracle -- a count it states ("N execute(s) committed") is
+        cross-checked against the client count, and a mismatch is a
+        violation. A retry-safe code after >=1 client completion is
+        a P1 violation whatever the rows say, and the batch is NEVER
+        resent. Forcing modes:
+          cancel   -- CancelRequest sent after the client has seen
+                      `cancel_after` CommandCompletes (deterministic
+                      mid-pipeline prefix);
+          timeout  -- one shared statement deadline (bind parameters
+                      share it) set from the measured build time;
+          plain    -- no fault, full batch acked.
+        `fired` for the cancel cell means a prefix actually happened
+        to the client (error after >=1 completion); for the timeout
+        cell it means a 57014/40003 was actually observed.
         """
         case = self.next_case()
-        n = 600
-        timeout = self.rng.choice([3, 5, 8, 12, 20, 30])
+        if mode is None:
+            mode = self.rng.choice(["cancel", "cancel", "timeout", "timeout", "plain"])
+        # cancel: one 8192-set deferred flush per chunked segment is
+        # not required -- flush-split chunks of 64; timeout: 20000
+        # sets so the calibrated deadline can land mid-append.
+        n = {"plain": 600, "cancel": 8192, "timeout": 20000}[mode]
+        if mode == "cancel" and cancel_after is None:
+            cancel_after = self.rng.choice([128, 512, 1024, 2048, 4096])
+        fault = {"cancel": "cancel-after-prefix",
+                 "timeout": "statement-timeout",
+                 "plain": "none"}[mode]
+        timeout_ms = 0
+        if mode == "timeout":
+            if route == "gateway":
+                # The gateway forwards binds before the backend
+                # appends, so the shared deadline must also cover
+                # forwarding time; sweep tiny values (the R2-F1 shape)
+                # and fractions around the measured gateway duration.
+                dur = self._calibrate_pipeline(route)
+                # Per-flush cycles (queue a flush at the backend +
+                # append it) are ~0.3-0.4 of the whole-batch duration;
+                # deadlines near the total duration always ack.
+                sweep = [3, max(1, int(dur * 0.30)), 35,
+                         max(1, int(dur * 0.35)), 5,
+                         max(1, int(dur * 0.40)), 25, 45]
+                idx = getattr(self, "_gw_timeout_idx", 0)
+                self._gw_timeout_idx = idx + 1
+                timeout_ms = sweep[idx % len(sweep)]
+            else:
+                dur = self._calibrate_pipeline(route)
+                timeout_ms = max(1, int(dur * self.rng.choice([0.14, 0.16, 0.18, 0.20])))
         port = self.route_port(route)
         rows_all = row_keys(case, 1, n)
+        params = pipeline_params(case, 1, n)
         fired = False
         outcome = "error"
+        client = None
         try:
-            with self.connect(port) as conn:
-                with conn.cursor() as cur:
-                    cur.execute(f"SET statement_timeout = '{timeout}ms'")
-
-                    def send():
-                        with conn.pipeline():
-                            for r in range(n):
-                                cur.execute(
-                                    "INSERT INTO wo (ts, sym, case_id, stmt_id, row_id, cnt) VALUES "
-                                    f"('{BASE_TS}','S{r % 7}',{case},1,{r},0)")
-
-                    try:
-                        send()
-                        outcome = "acked"
-                    except Exception as e:
-                        code = getattr(e, "sqlstate", None) or ""
-                        msg = e.diag.message_primary if getattr(e, "diag", None) else str(e)
-                        fired = code in ("57014", "40003")
-                        cls = classify(code, msg)
-                        m = re.search(r"(\d+) execute\(s\) committed", msg)
-                        acked = int(m.group(1)) if m else None
-                        obs, _ = self.leader_observed(route)
-                        present_rows = [r for r in rows_all if obs.get(r, 0) > 0]
-                        present = len(present_rows)
-                        print(f"  pipeline route={route} timeout={timeout}ms code={code} "
-                              f"class={cls} acked={acked} present={present}/{n}", flush=True)
-                        if cls == RETRY_SAFE:
-                            if present > 0 or (acked or 0) > 0:
-                                self.oracle.fail(
-                                    f"P1 insert-pipeline route={route} timeout={timeout}ms "
-                                    f"code={code} acked={acked} present={present}/{n} "
-                                    f"(retry-safe after prefix)")
-                                outcome = "error"
-                            else:
-                                # P4: nothing applied, so resending the
-                                # whole pipeline is safe. Fresh budget.
-                                try:
-                                    cur.execute("SET statement_timeout = 0")
-                                except Exception:
-                                    pass
-                                try:
-                                    send()
-                                    outcome = "acked"
-                                except Exception as e2:
-                                    code2 = getattr(e2, "sqlstate", None) or ""
-                                    self.oracle.fail(
-                                        f"P4 insert-pipeline route={route}: retry after "
-                                        f"retry-safe failed again code={code2}")
-                                    outcome = "error"
-                        elif cls == UNKNOWN:
-                            if code == "40003" and acked is None:
-                                self.oracle.fail(
-                                    f"P2 insert-pipeline route={route}: 40003 without an "
-                                    f"acknowledged-execute count (msg={msg[:80]!r}); "
-                                    f"present={present}/{n} cannot be reconciled")
-                            elif acked is not None:
-                                self.oracle.check_pipeline_acks(
-                                    obs, rows_all, acked, "pipeline")
-                            self.oracle.adopt_unknown_insert(obs, rows_all, False, "pipeline")
-                            outcome = "unknown"
-                        else:
-                            if acked is not None:
-                                self.oracle.check_pipeline_acks(
-                                    obs, rows_all, acked, "pipeline")
-                            for r in present_rows:
-                                self.oracle.alive[r] = 0
+            client = self._pipeline_client(port)
+            client.connect()
+            err = client.simple_query(f"SET statement_timeout = '{timeout_ms}ms'")
+            if err:
+                raise RuntimeError(f"pipeline SET failed: {err}")
+            client.prepare()
+            if mode == "cancel":
+                res = client.run_pipeline_chunked(
+                    params, chunk=64, cancel_after=cancel_after)
+            else:
+                res = client.run_pipeline(params)
+            client_acks = res["acks"]
+            code, msg = res["code"], res["msg"]
+            claimed = res["claimed"]
+            obs, _ = self.leader_observed(route)
+            present_rows = [r for r in rows_all if obs.get(r, 0) > 0]
+            present = len(present_rows)
+            prefix = res["error"] and client_acks > 0
+            print(f"  pipeline route={route} mode={mode} timeout={timeout_ms}ms "
+                  f"cancel_after={cancel_after} code={code or 'acked'} "
+                  f"client_acks={client_acks} claimed={claimed} "
+                  f"present={present}/{n} prefix={prefix}", flush=True)
+            # The server's stated count is checked against the client's.
+            # The count in the error text is per deferred flush
+            # (DEFERRED_MAX_SETS = 8192 sets in src/pg/extended.rs):
+            # a multi-flush batch legitimately shows
+            # client_acks - claimed == 8192 * (earlier acked flushes).
+            # Any other disagreement is a violation (F3c: claimed 50,
+            # client 100, present 50).
+            if claimed is not None and (
+                    claimed > client_acks
+                    or (client_acks - claimed) % 8192 != 0):
+                self.oracle.fail(
+                    f"P2 insert-pipeline route={route}: server claimed "
+                    f"{claimed} execute(s) committed but the client received "
+                    f"{client_acks} CommandComplete(s)")
+            if mode == "cancel":
+                fired = prefix
+            elif mode == "timeout":
+                fired = code in ("57014", "40003")
+            if not res["error"]:
+                if mode == "cancel" and res["cancel_sent"]:
+                    # Cancel had no effect (e.g. the gateway buffered
+                    # the whole request and answered after completion):
+                    # every execute was acknowledged and is present,
+                    # so the data promises hold and the batch adopts
+                    # as acked. `fired` stays 0 -- no prefix-error was
+                    # forced through this route.
+                    print(f"  pipeline route={route}: cancel after "
+                          f"{cancel_after} ack(s) had no effect "
+                          f"(acks={client_acks} present={present}/{n})",
+                          flush=True)
+                if client_acks != n:
+                    self.oracle.fail(
+                        f"P2 insert-pipeline route={route}: batch acked with no "
+                        f"error but client received {client_acks} "
+                        f"CommandComplete(s) for {n} executes "
+                        f"(present={present}/{n})")
+                    outcome = "error"
+                else:
+                    self.oracle.check_pipeline_acks(
+                        obs, rows_all, client_acks, "pipeline")
+                    outcome = "acked"
+            else:
+                cls = classify(code, msg)  # ValueError (P6) propagates
+                if cls == RETRY_SAFE:
+                    if client_acks > 0 or present > 0:
+                        # Retry-safe after the client saw completions:
+                        # a violation whatever the rows say, and the
+                        # tester never resends such a batch.
+                        self.oracle.fail(
+                            f"P1 insert-pipeline route={route} mode={mode} "
+                            f"code={code} client_acks={client_acks} "
+                            f"present={present}/{n} (retry-safe after "
+                            f"client-acknowledged prefix; not resent)")
+                        for r in present_rows:
+                            self.oracle.alive[r] = 0
+                        outcome = "error"
+                    else:
+                        # Nothing applied and nothing acknowledged:
+                        # resending the whole pipeline is safe (P4).
+                        err2 = client.simple_query("SET statement_timeout = '0ms'")
+                        if err2:
+                            raise RuntimeError(f"pipeline resend SET failed: {err2}")
+                        res2 = client.run_pipeline(params)
+                        if res2["error"] or res2["acks"] != n:
+                            self.oracle.fail(
+                                f"P4 insert-pipeline route={route}: retry after "
+                                f"retry-safe failed again code={res2['code']} "
+                                f"acks={res2['acks']}")
                             outcome = "error"
-                    finally:
-                        try:
-                            cur.execute("SET statement_timeout = 0")
-                        except Exception:
-                            pass
+                        else:
+                            outcome = "acked"
+                elif cls == UNKNOWN:
+                    self.oracle.check_pipeline_acks(
+                        obs, rows_all, client_acks, "pipeline")
+                    self.oracle.adopt_unknown_insert(obs, rows_all, False, "pipeline")
+                    outcome = "unknown"
+                else:
+                    self.oracle.check_pipeline_acks(
+                        obs, rows_all, client_acks, "pipeline")
+                    for r in present_rows:
+                        self.oracle.alive[r] = 0
+                    outcome = "error"
         except ValueError:
             raise
         except Exception as e:
             self.oracle.fail(f"pipeline {route}: {e}")
             outcome = "error"
         finally:
-            self.mark("insert-pipeline", route, "statement-timeout", fired)
+            if client is not None:
+                client.close()
+            self.mark("insert-pipeline", route, fault, fired)
         if outcome == "acked":
             for r in rows_all:
                 self.oracle.alive[r] = 0
@@ -1497,7 +2026,7 @@ def main():
     ap.add_argument("--self-test", action="store_true")
     args = ap.parse_args()
     if args.self_test:
-        return oracle_self_test()
+        return oracle_self_test() or pipeline_client_self_test()
     try:
         import psycopg  # noqa: F401
     except ImportError:
