@@ -1,6 +1,6 @@
 [package]
 name = "esuyo-tsdb"
-version = "0.1.0"
+version = "1.0.0"
 edition = "2021"
 description = "Phase 1 storage engine for a Rust time-series database: mmap column files, daily partitions, symbol dictionary"
 license = "Apache-2.0"
