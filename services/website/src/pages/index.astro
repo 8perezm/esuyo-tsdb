@@ -8,7 +8,7 @@ import '../styles/product.css';
 import { Code } from 'astro:components';
 import ThemeProvider from '../components/ThemeProvider.astro';
 import codeTheme from '../styles/code-theme.mjs';
-import { GITHUB_URL, UMAMI_SCRIPT_URL, UMAMI_WEBSITE_ID } from '../site.mjs';
+import { GITHUB_URL, UMAMI_SCRIPT_URL, UMAMI_WEBSITE_ID, ANA_SCRIPT_URL, ANA_KEY } from '../site.mjs';
 // Real results, produced by scripts/gen_showcase.py. Times are seconds after 09:30.
 import data from '../data/showcase.json';
 import headFont from '@fontsource-variable/space-grotesk/files/space-grotesk-latin-wght-normal.woff2?url';
@@ -125,6 +125,7 @@ for row in conn.execute("""
   <link rel="icon" type="image/svg+xml" href={`${base}/favicon.svg`} />
   <ThemeProvider />
   <script is:inline defer src={UMAMI_SCRIPT_URL} data-website-id={UMAMI_WEBSITE_ID} data-domains="esuyo.com"></script>
+  <script is:inline defer src={ANA_SCRIPT_URL} data-key={ANA_KEY} data-domain="esuyo.com"></script>
 </head>
 <body>
   <div class="field hero">
